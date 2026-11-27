@@ -1,11 +1,13 @@
 package dast_test
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -185,5 +187,209 @@ func TestDiscoverOpenAPIURL(t *testing.T) {
 	defer srvEmpty.Close()
 	if got := dast.DiscoverOpenAPIURL(srvEmpty.URL); got != "" {
 		t.Fatalf("expected empty string when no spec exists, got %q", got)
+	}
+}
+
+func TestSchemathesisStatefulAndJUnitCoverage(t *testing.T) {
+	// 1. Parse multi-testcase JUnit XML (<testsuite> root and <testsuites> root)
+	rawSuiteXML := []byte(`<testsuite name="schemathesis" tests="2" failures="1">
+  <testcase name="GET /api/v1/users/{id}" time="0.12"/>
+  <testcase name="POST /api/v1/orders" time="0.25">
+    <failure message="500 Internal Server Error">Server returned 500 on POST /api/v1/orders</failure>
+  </testcase>
+</testsuite>`)
+
+	findings, testedOps, err := dast.ParseSchemathesisJUnitXML(rawSuiteXML)
+	if err != nil {
+		t.Fatalf("ParseSchemathesisJUnitXML failed: %v", err)
+	}
+	wantOps := []string{"GET /api/v1/users/{}", "POST /api/v1/orders"}
+	if !reflect.DeepEqual(testedOps, wantOps) {
+		t.Fatalf("expected testedOps %v, got %v", wantOps, testedOps)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %+v", findings)
+	}
+	if findings[0].Tool != "schemathesis" || findings[0].Severity != types.SeverityHigh ||
+		findings[0].Endpoint != "POST /api/v1/orders" || findings[0].CWE != "CWE-755" {
+		t.Fatalf("unexpected schemathesis JUnit finding: %+v", findings[0])
+	}
+
+	// Also verify <testsuites> root with duplicate operations and <error> element
+	rawSuitesXML := []byte(`<testsuites>
+  <testsuite name="suite1">
+    <testcase name="GET /api/v1/users/{userId}"/>
+    <testcase name="DELETE /api/v1/orders/{id}">
+      <error message="Connection error">Broken pipe</error>
+    </testcase>
+  </testsuite>
+</testsuites>`)
+	findings2, testedOps2, err := dast.ParseSchemathesisJUnitXML(rawSuitesXML)
+	if err != nil {
+		t.Fatalf("ParseSchemathesisJUnitXML (<testsuites>) failed: %v", err)
+	}
+	wantOps2 := []string{"DELETE /api/v1/orders/{}", "GET /api/v1/users/{}"}
+	if !reflect.DeepEqual(testedOps2, wantOps2) {
+		t.Fatalf("expected testedOps %v, got %v", wantOps2, testedOps2)
+	}
+	if len(findings2) != 1 || findings2[0].CWE != "CWE-755" || findings2[0].Endpoint != "DELETE /api/v1/orders/{}" {
+		t.Fatalf("unexpected <testsuites> finding: %+v", findings2)
+	}
+
+	// 2a. RunDASTSuiteWithOutcome in ModeDocker with HTTP OpenAPI spec
+	srvWithSpec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/openapi.json" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"openapi":"3.0.0","info":{"title":"API","version":"1.0"},"paths":{}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srvWithSpec.Close()
+
+	var dockerCmds []runner.ResolvedCommand
+	dockerOutcome, err := dast.RunDASTSuiteWithOutcome(context.Background(), dast.DASTOptions{
+		BaseURL:        srvWithSpec.URL,
+		RequireOpenAPI: true,
+		Mode:           runner.ModeDocker,
+	}, func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		dockerCmds = append(dockerCmds, cmd)
+		if len(dockerCmds) == 3 {
+			joined := strings.Join(cmd.Args, " ")
+			if !strings.Contains(joined, "--stateful=links") {
+				t.Fatalf("expected --stateful=links in Docker Schemathesis args: %v", cmd.Args)
+			}
+			if !strings.Contains(joined, "--junit-xml=/out/schemathesis-junit.xml") {
+				t.Fatalf("expected --junit-xml=/out/schemathesis-junit.xml in Docker Schemathesis args: %v", cmd.Args)
+			}
+			// Simulate Schemathesis writing JUnit XML inside /out mount
+			for i, a := range cmd.Args {
+				if a == "-v" && i+1 < len(cmd.Args) && strings.HasSuffix(cmd.Args[i+1], ":/out:rw") {
+					hostOut := strings.TrimSuffix(cmd.Args[i+1], ":/out:rw")
+					if wErr := os.WriteFile(filepath.Join(hostOut, "schemathesis-junit.xml"), rawSuiteXML, 0o644); wErr != nil {
+						t.Fatalf("failed to write mock JUnit XML: %v", wErr)
+					}
+				}
+			}
+		}
+		return runner.ToolExecutionResult{ExitCode: 0, OK: true}, nil
+	})
+	if err != nil {
+		t.Fatalf("RunDASTSuiteWithOutcome (ModeDocker) failed: %v", err)
+	}
+	if len(dockerCmds) != 3 {
+		t.Fatalf("expected 3 DAST commands in ModeDocker, got %d", len(dockerCmds))
+	}
+	if !reflect.DeepEqual(dockerOutcome.TestedOperationIDs, wantOps) {
+		t.Fatalf("expected Docker TestedOperationIDs %v, got %v", wantOps, dockerOutcome.TestedOperationIDs)
+	}
+	if len(dockerOutcome.Findings) != 1 || dockerOutcome.Findings[0].CWE != "CWE-755" {
+		t.Fatalf("expected 1 CWE-755 finding from Docker JUnit XML, got %+v", dockerOutcome.Findings)
+	}
+
+	// 2b. RunDASTSuiteWithOutcome in ModeLocal with local-only OpenAPISpecBytes (server does not expose /openapi.json)
+	srvNoSpec := httptest.NewServer(http.NotFoundHandler())
+	defer srvNoSpec.Close()
+
+	localSpec := []byte(`{"openapi":"3.0.0","info":{"title":"Local","version":"1.0"},"paths":{"/api/v1/users/{id}":{"get":{"responses":{"200":{"description":"ok"}}}}}}`)
+	var localCmds []runner.ResolvedCommand
+	var stagedZAPFound, stagedSchemaFound bool
+
+	localOutcome, err := dast.RunDASTSuiteWithOutcome(context.Background(), dast.DASTOptions{
+		BaseURL:          srvNoSpec.URL,
+		TargetDir:        t.TempDir(),
+		OpenAPISpecBytes: localSpec,
+		RequireOpenAPI:   true,
+		Mode:             runner.ModeLocal,
+	}, func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		localCmds = append(localCmds, cmd)
+		switch len(localCmds) {
+		case 2: // ZAP
+			for i, a := range cmd.Args {
+				if a == "-t" && i+1 < len(cmd.Args) {
+					specContent, rErr := os.ReadFile(cmd.Args[i+1])
+					if rErr == nil && bytes.Equal(specContent, localSpec) {
+						stagedZAPFound = true
+					}
+				}
+			}
+		case 3: // Schemathesis
+			joined := strings.Join(cmd.Args, " ")
+			if !strings.Contains(joined, "--stateful=links") {
+				t.Fatalf("expected --stateful=links in Local Schemathesis args: %v", cmd.Args)
+			}
+			if !strings.Contains(joined, "--base-url "+srvNoSpec.URL) {
+				t.Fatalf("expected --base-url %s in Local Schemathesis args: %v", srvNoSpec.URL, cmd.Args)
+			}
+			var junitPath string
+			for _, a := range cmd.Args {
+				if strings.HasPrefix(a, "--junit-xml=") {
+					junitPath = strings.TrimPrefix(a, "--junit-xml=")
+				}
+			}
+			if junitPath == "" || !strings.HasSuffix(junitPath, string(filepath.Separator)+"schemathesis-junit.xml") {
+				t.Fatalf("expected --junit-xml=<outDir>/schemathesis-junit.xml in Local mode, got args: %v", cmd.Args)
+			}
+			if len(cmd.Args) >= 2 && cmd.Args[0] == "run" {
+				specContent, rErr := os.ReadFile(cmd.Args[1])
+				if rErr == nil && bytes.Equal(specContent, localSpec) {
+					stagedSchemaFound = true
+				}
+			}
+			if wErr := os.WriteFile(junitPath, rawSuiteXML, 0o644); wErr != nil {
+				t.Fatalf("failed to write local mock JUnit XML: %v", wErr)
+			}
+		}
+		return runner.ToolExecutionResult{ExitCode: 0, OK: true}, nil
+	})
+	if err != nil {
+		t.Fatalf("RunDASTSuiteWithOutcome (ModeLocal + OpenAPISpecBytes) failed: %v", err)
+	}
+	if len(localCmds) != 3 {
+		t.Fatalf("expected all 3 tools to run with local OpenAPISpecBytes, got %d", len(localCmds))
+	}
+	if !stagedZAPFound || !stagedSchemaFound {
+		t.Fatalf("expected staged OpenAPI spec file in ZAP (%v) and Schemathesis (%v) workdirs", stagedZAPFound, stagedSchemaFound)
+	}
+	for _, f := range localOutcome.Findings {
+		if f.ID == "dast-openapi-missing" {
+			t.Fatalf("did not expect dast-openapi-missing when OpenAPISpecBytes is provided")
+		}
+	}
+	if !reflect.DeepEqual(localOutcome.TestedOperationIDs, wantOps) {
+		t.Fatalf("expected Local TestedOperationIDs %v, got %v", wantOps, localOutcome.TestedOperationIDs)
+	}
+
+	// 2c. RunDASTSuiteWithOutcome in ModeDocker with local-only OpenAPISpecBytes
+	var dockerStagedCmds []runner.ResolvedCommand
+	_, err = dast.RunDASTSuiteWithOutcome(context.Background(), dast.DASTOptions{
+		BaseURL:          "http://127.0.0.1:3000",
+		OpenAPISpecBytes: localSpec,
+		RequireOpenAPI:   true,
+		Mode:             runner.ModeDocker,
+	}, func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		dockerStagedCmds = append(dockerStagedCmds, cmd)
+		if len(dockerStagedCmds) == 2 {
+			joined := strings.Join(cmd.Args, " ")
+			if !strings.Contains(joined, "-t /zap/wrk/openapi-spec") {
+				t.Fatalf("expected ZAP docker target /zap/wrk/openapi-spec, got: %v", cmd.Args)
+			}
+		}
+		if len(dockerStagedCmds) == 3 {
+			joined := strings.Join(cmd.Args, " ")
+			if !strings.Contains(joined, "run /out/openapi-spec") ||
+				!strings.Contains(joined, "--base-url http://host.docker.internal:3000") ||
+				!strings.Contains(joined, "--stateful=links") ||
+				!strings.Contains(joined, "--junit-xml=/out/schemathesis-junit.xml") {
+				t.Fatalf("unexpected Docker staged Schemathesis args: %v", cmd.Args)
+			}
+		}
+		return runner.ToolExecutionResult{ExitCode: 0, OK: true}, nil
+	})
+	if err != nil {
+		t.Fatalf("RunDASTSuiteWithOutcome (ModeDocker + OpenAPISpecBytes) failed: %v", err)
+	}
+	if len(dockerStagedCmds) != 3 {
+		t.Fatalf("expected 3 Docker commands with staged spec, got %d", len(dockerStagedCmds))
 	}
 }

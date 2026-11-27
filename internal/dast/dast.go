@@ -5,15 +5,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/inventory"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/runner"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/types"
 )
@@ -176,12 +180,153 @@ func ParseSchemathesisOutput(stdout string, exitCode int) []types.SecurityFindin
 	return findings
 }
 
+type junitFailure struct {
+	Message string `xml:"message,attr"`
+	Type    string `xml:"type,attr"`
+	Text    string `xml:",chardata"`
+}
+
+type junitTestCase struct {
+	Name      string         `xml:"name,attr"`
+	Classname string         `xml:"classname,attr"`
+	Failures  []junitFailure `xml:"failure"`
+	Errors    []junitFailure `xml:"error"`
+}
+
+type junitTestSuite struct {
+	Name       string           `xml:"name,attr"`
+	TestCases  []junitTestCase  `xml:"testcase"`
+	TestSuites []junitTestSuite `xml:"testsuite"`
+}
+
+type junitDocument struct {
+	XMLName    xml.Name
+	TestSuites []junitTestSuite `xml:"testsuite"`
+	TestCases  []junitTestCase  `xml:"testcase"`
+}
+
+var junitOperationRe = regexp.MustCompile(`(?i)\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)\s+([^\s\]]+)`)
+
+func collectJUnitTestCases(doc junitDocument) []junitTestCase {
+	var cases []junitTestCase
+	cases = append(cases, doc.TestCases...)
+	var walk func(suites []junitTestSuite)
+	walk = func(suites []junitTestSuite) {
+		for _, s := range suites {
+			cases = append(cases, s.TestCases...)
+			if len(s.TestSuites) > 0 {
+				walk(s.TestSuites)
+			}
+		}
+	}
+	walk(doc.TestSuites)
+	return cases
+}
+
+func extractJUnitOperationKey(name string) string {
+	m := junitOperationRe.FindStringSubmatch(strings.TrimSpace(name))
+	if len(m) != 3 {
+		return ""
+	}
+	rawPath := m[2]
+	if isHTTPURL(rawPath) {
+		if u, err := url.Parse(rawPath); err == nil && u.Path != "" {
+			rawPath = u.Path
+		}
+	}
+	return inventory.OperationKey(m[1], rawPath)
+}
+
+func formatJUnitFailureDescription(failures, errors []junitFailure) string {
+	var parts []string
+	seen := make(map[string]struct{})
+	addPart := func(s string) {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return
+		}
+		if _, ok := seen[trimmed]; ok {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		parts = append(parts, trimmed)
+	}
+	for _, f := range failures {
+		addPart(f.Message)
+		addPart(f.Text)
+	}
+	for _, e := range errors {
+		addPart(e.Message)
+		addPart(e.Text)
+	}
+	if len(parts) == 0 {
+		return "Schemathesis property-based API fuzzing triggered a 5xx or schema conformance error"
+	}
+	return strings.Join(parts, ": ")
+}
+
+// ParseSchemathesisJUnitXML parses Schemathesis JUnit XML (<testsuites> or <testsuite> root),
+// returning high-severity findings for failed/errored testcases and sorted canonical operation keys.
+func ParseSchemathesisJUnitXML(rawXML []byte) ([]types.SecurityFinding, []string, error) {
+	if len(bytes.TrimSpace(rawXML)) == 0 {
+		return nil, nil, nil
+	}
+	var doc junitDocument
+	if err := xml.Unmarshal(rawXML, &doc); err != nil {
+		return nil, nil, fmt.Errorf("parse schemathesis junit xml: %w", err)
+	}
+	if doc.XMLName.Local != "testsuites" && doc.XMLName.Local != "testsuite" {
+		return nil, nil, fmt.Errorf("parse schemathesis junit xml: unexpected root element %q", doc.XMLName.Local)
+	}
+
+	var findings []types.SecurityFinding
+	opSet := make(map[string]struct{})
+	for _, tc := range collectJUnitTestCases(doc) {
+		opKey := extractJUnitOperationKey(tc.Name)
+		if opKey != "" {
+			opSet[opKey] = struct{}{}
+		}
+		if len(tc.Failures) == 0 && len(tc.Errors) == 0 {
+			continue
+		}
+		endpoint := opKey
+		if endpoint == "" {
+			endpoint = strings.TrimSpace(tc.Name)
+		}
+		findings = append(findings, types.SecurityFinding{
+			ID:          fmt.Sprintf("schemathesis-%d", len(findings)+1),
+			Category:    types.CategoryDAST,
+			Tool:        "schemathesis",
+			Severity:    types.SeverityHigh,
+			Title:       fmt.Sprintf("OpenAPI fuzzing failure on %s", endpoint),
+			Description: formatJUnitFailureDescription(tc.Failures, tc.Errors),
+			Endpoint:    endpoint,
+			CWE:         "CWE-755",
+		})
+	}
+
+	testedOps := make([]string, 0, len(opSet))
+	for op := range opSet {
+		testedOps = append(testedOps, op)
+	}
+	sort.Strings(testedOps)
+	return findings, testedOps, nil
+}
+
 type DASTOptions struct {
-	BaseURL        string
-	OpenAPIURL     string
-	BearerToken    string
-	RequireOpenAPI bool
-	Mode           runner.ExecutionMode
+	BaseURL          string
+	OpenAPIURL       string
+	TargetDir        string
+	OpenAPISpecBytes []byte
+	BearerToken      string
+	RequireOpenAPI   bool
+	Mode             runner.ExecutionMode
+}
+
+type DASTSuiteOutcome struct {
+	Findings              []types.SecurityFinding
+	TestedOperationIDs    []string
+	ResolvedOpenAPISource string
 }
 
 var openAPICandidatePaths = []string{
@@ -217,6 +362,29 @@ func DiscoverOpenAPIURL(baseURL string) string {
 	return ""
 }
 
+func isHTTPURL(raw string) bool {
+	return strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://")
+}
+
+func resolveHTTPURL(baseURL, raw string) string {
+	full := raw
+	if !isHTTPURL(full) {
+		if !strings.HasPrefix(full, "/") {
+			full = "/" + full
+		}
+		full = strings.TrimRight(baseURL, "/") + full
+	}
+	return full
+}
+
+func writeStagedSpec(outDir string, specBytes []byte) (string, error) {
+	specPath := filepath.Join(outDir, "openapi-spec")
+	if err := os.WriteFile(specPath, specBytes, 0o644); err != nil {
+		return "", fmt.Errorf("stage openapi spec: %w", err)
+	}
+	return specPath, nil
+}
+
 func RunDASTSuite(ctx context.Context, baseURL string, openapiURL string, mode runner.ExecutionMode, execFn runner.CommandExecutor) ([]types.SecurityFinding, error) {
 	return RunDASTSuiteWithOptions(ctx, DASTOptions{
 		BaseURL:    baseURL,
@@ -226,6 +394,12 @@ func RunDASTSuite(ctx context.Context, baseURL string, openapiURL string, mode r
 }
 
 func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runner.CommandExecutor) ([]types.SecurityFinding, error) {
+	outcome, err := RunDASTSuiteWithOutcome(ctx, opts, execFn)
+	return outcome.Findings, err
+}
+
+func RunDASTSuiteWithOutcome(ctx context.Context, opts DASTOptions, execFn runner.CommandExecutor) (DASTSuiteOutcome, error) {
+	var outcome DASTSuiteOutcome
 	var all []types.SecurityFinding
 
 	targetURLFor := func(tool runner.ToolName, raw string) string {
@@ -241,18 +415,39 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 		resolvedOpenAPI = DiscoverOpenAPIURL(opts.BaseURL)
 	}
 
+	specBytes := opts.OpenAPISpecBytes
+	if len(specBytes) == 0 && strings.TrimSpace(opts.TargetDir) != "" &&
+		(resolvedOpenAPI == "" || (!isHTTPURL(resolvedOpenAPI) && !strings.HasPrefix(resolvedOpenAPI, "/"))) {
+		if doc, src, _, loadErr := inventory.LoadOpenAPISpec(ctx, inventory.LoadOpenAPIOptions{
+			TargetDir:     opts.TargetDir,
+			ConfiguredURL: resolvedOpenAPI,
+		}); loadErr == nil && len(bytes.TrimSpace(doc)) > 0 {
+			specBytes = doc
+			if resolvedOpenAPI == "" {
+				resolvedOpenAPI = src
+			}
+		}
+	}
+
+	hasHTTPPath := isHTTPURL(resolvedOpenAPI) || strings.HasPrefix(resolvedOpenAPI, "/")
+	useStagedSpec := !hasHTTPPath && len(specBytes) > 0
+	hasOpenAPI := useStagedSpec || resolvedOpenAPI != ""
+
+	if useStagedSpec {
+		if resolvedOpenAPI != "" {
+			outcome.ResolvedOpenAPISource = resolvedOpenAPI
+		} else {
+			outcome.ResolvedOpenAPISource = "local-openapi-spec"
+		}
+	} else if resolvedOpenAPI != "" {
+		outcome.ResolvedOpenAPISource = resolveHTTPURL(opts.BaseURL, resolvedOpenAPI)
+	}
+
 	openAPIFor := func(tool runner.ToolName) string {
 		if resolvedOpenAPI == "" {
 			return ""
 		}
-		full := resolvedOpenAPI
-		if !strings.HasPrefix(full, "http://") && !strings.HasPrefix(full, "https://") {
-			if !strings.HasPrefix(full, "/") {
-				full = "/" + full
-			}
-			full = strings.TrimRight(opts.BaseURL, "/") + full
-		}
-		return targetURLFor(tool, full)
+		return targetURLFor(tool, resolveHTTPURL(opts.BaseURL, resolvedOpenAPI))
 	}
 
 	nucleiArgs := []string{"-u", targetURLFor(runner.ToolNuclei, opts.BaseURL), "-jsonl", "-silent"}
@@ -267,27 +462,40 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 		AllowedExitCodes: []int{0, 1},
 	}, execFn)
 	if err != nil {
-		return nil, fmt.Errorf("nuclei execution failed: %w", err)
+		return DASTSuiteOutcome{}, fmt.Errorf("nuclei execution failed: %w", err)
 	}
 	if strings.TrimSpace(nucleiRes.Stdout) != "" {
 		f, pErr := ParseNucleiJSONLOutput([]byte(nucleiRes.Stdout))
 		if pErr != nil {
-			return nil, pErr
+			return DASTSuiteOutcome{}, pErr
 		}
 		all = append(all, f...)
 	}
 
-	if resolvedOpenAPI != "" {
+	if hasOpenAPI {
 		parentDir, outDir, tErr := runner.CreateIsolatedWorkDir("zap-conformance-")
 		if tErr != nil {
-			return nil, tErr
+			return DASTSuiteOutcome{}, tErr
 		}
 		defer os.RemoveAll(parentDir)
 
 		zapReportFile := filepath.Join(outDir, "zap-report.json")
 		zapReportArg := zapReportFile
-		if runner.ResolveEffectiveMode(opts.Mode, runner.ToolZAP) == runner.ModeDocker {
+		zapTarget := openAPIFor(runner.ToolZAP)
+		zapDocker := runner.ResolveEffectiveMode(opts.Mode, runner.ToolZAP) == runner.ModeDocker
+		if zapDocker {
 			zapReportArg = "zap-report.json" // written inside /zap/wrk
+		}
+		if useStagedSpec {
+			stagedZAPPath, sErr := writeStagedSpec(outDir, specBytes)
+			if sErr != nil {
+				return DASTSuiteOutcome{}, sErr
+			}
+			if zapDocker {
+				zapTarget = "/zap/wrk/openapi-spec"
+			} else {
+				zapTarget = stagedZAPPath
+			}
 		}
 
 		var zapEnv []string
@@ -300,14 +508,14 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 
 		zapRes, zErr := runner.RunTool(ctx, runner.ToolInvocationOptions{
 			Tool:             runner.ToolZAP,
-			Args:             []string{"zap-api-scan.py", "-t", openAPIFor(runner.ToolZAP), "-f", "openapi", "-J", zapReportArg},
+			Args:             []string{"zap-api-scan.py", "-t", zapTarget, "-f", "openapi", "-J", zapReportArg},
 			WorkDir:          outDir,
 			Mode:             opts.Mode,
 			Env:              zapEnv,
 			AllowedExitCodes: []int{0, 1, 2},
 		}, execFn)
 		if zErr != nil {
-			return nil, fmt.Errorf("zap execution failed: %w", zErr)
+			return DASTSuiteOutcome{}, fmt.Errorf("zap execution failed: %w", zErr)
 		}
 		rawZAP, readErr := os.ReadFile(zapReportFile)
 		if readErr != nil || len(rawZAP) == 0 {
@@ -316,12 +524,49 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 		if len(strings.TrimSpace(string(rawZAP))) > 0 {
 			f, pErr := ParseZAPJSONOutput(rawZAP)
 			if pErr != nil {
-				return nil, pErr
+				return DASTSuiteOutcome{}, pErr
 			}
 			all = append(all, f...)
 		}
 
-		schemaArgs := []string{"run", openAPIFor(runner.ToolSchemathesis), "--checks", "all"}
+		schemaParentDir, schemaOutDir, sWorkErr := runner.CreateIsolatedWorkDir("schemathesis-conformance-")
+		if sWorkErr != nil {
+			return DASTSuiteOutcome{}, sWorkErr
+		}
+		defer os.RemoveAll(schemaParentDir)
+
+		schemaReportFile := filepath.Join(schemaOutDir, "schemathesis-junit.xml")
+		schemaReportArg := schemaReportFile
+		schemaDocker := runner.ResolveEffectiveMode(opts.Mode, runner.ToolSchemathesis) == runner.ModeDocker
+		if schemaDocker {
+			schemaReportArg = "/out/schemathesis-junit.xml"
+		}
+
+		var schemaArgs []string
+		if useStagedSpec {
+			stagedSchemaPath, sErr := writeStagedSpec(schemaOutDir, specBytes)
+			if sErr != nil {
+				return DASTSuiteOutcome{}, sErr
+			}
+			schemaTarget := stagedSchemaPath
+			if schemaDocker {
+				schemaTarget = "/out/openapi-spec"
+			}
+			schemaArgs = []string{
+				"run", schemaTarget,
+				"--base-url", targetURLFor(runner.ToolSchemathesis, opts.BaseURL),
+				"--checks", "all",
+				"--stateful=links",
+				"--junit-xml=" + schemaReportArg,
+			}
+		} else {
+			schemaArgs = []string{
+				"run", openAPIFor(runner.ToolSchemathesis),
+				"--checks", "all",
+				"--stateful=links",
+				"--junit-xml=" + schemaReportArg,
+			}
+		}
 		if opts.BearerToken != "" {
 			schemaArgs = append(schemaArgs, "-H", "Authorization: Bearer "+opts.BearerToken)
 		}
@@ -329,13 +574,24 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 		schemaRes, sErr := runner.RunTool(ctx, runner.ToolInvocationOptions{
 			Tool:             runner.ToolSchemathesis,
 			Args:             schemaArgs,
+			WorkDir:          schemaOutDir,
 			Mode:             opts.Mode,
 			AllowedExitCodes: []int{0, 1},
 		}, execFn)
 		if sErr != nil {
-			return nil, fmt.Errorf("schemathesis execution failed: %w", sErr)
+			return DASTSuiteOutcome{}, fmt.Errorf("schemathesis execution failed: %w", sErr)
 		}
-		all = append(all, ParseSchemathesisOutput(schemaRes.Stdout, schemaRes.ExitCode)...)
+		rawJUnit, junitReadErr := os.ReadFile(schemaReportFile)
+		if junitReadErr == nil && len(bytes.TrimSpace(rawJUnit)) > 0 {
+			junitFindings, testedOps, pErr := ParseSchemathesisJUnitXML(rawJUnit)
+			if pErr != nil {
+				return DASTSuiteOutcome{}, pErr
+			}
+			all = append(all, junitFindings...)
+			outcome.TestedOperationIDs = testedOps
+		} else {
+			all = append(all, ParseSchemathesisOutput(schemaRes.Stdout, schemaRes.ExitCode)...)
+		}
 	} else if opts.RequireOpenAPI {
 		all = append(all, types.SecurityFinding{
 			ID:       "dast-openapi-missing",
@@ -347,5 +603,6 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 		})
 	}
 
-	return all, nil
+	outcome.Findings = all
+	return outcome, nil
 }
