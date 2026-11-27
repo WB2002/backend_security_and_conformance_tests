@@ -155,8 +155,78 @@ func buildSARIFCodeFlows(flows [][]types.CodeFlowStep, fallbackURI string) []map
 	return codeFlows
 }
 
+func buildSARIFProperties(cwe, owasp string) map[string]any {
+	props := make(map[string]any)
+	if cwe != "" {
+		props["cwe"] = cwe
+	}
+	if owasp != "" {
+		props["owasp"] = owasp
+	}
+	if len(props) == 0 {
+		return nil
+	}
+	return props
+}
+
+func appendSARIFCheckResults(
+	results []map[string]any,
+	addRule func(id, title string),
+	checks []types.PenTestCheckResult,
+	tag string,
+) []map[string]any {
+	for _, chk := range checks {
+		if chk.Status != "failed" {
+			continue
+		}
+		uri := chk.Endpoint
+		if uri == "" {
+			uri = "api"
+		}
+		resObj := map[string]any{
+			"ruleId": chk.ID,
+			"level":  sarifLevel(chk.Severity),
+			"message": map[string]any{
+				"text": fmt.Sprintf("[%s] %s: %s", tag, chk.Name, chk.Details),
+			},
+			"locations": []map[string]any{
+				{
+					"physicalLocation": map[string]any{
+						"artifactLocation": map[string]any{"uri": uri},
+						"region":           map[string]any{"startLine": 1},
+					},
+				},
+			},
+		}
+		if props := buildSARIFProperties(chk.CWE, chk.OWASP); props != nil {
+			resObj["properties"] = props
+		}
+		addRule(chk.ID, chk.Name)
+		results = append(results, resObj)
+	}
+	return results
+}
+
 func GenerateSARIFReport(card types.ConformanceScorecard) ([]byte, error) {
 	results := make([]map[string]any, 0)
+	rules := make([]map[string]any, 0)
+	seenRules := make(map[string]bool)
+	addRule := func(id, title string) {
+		if id == "" || seenRules[id] {
+			return
+		}
+		seenRules[id] = true
+		if title == "" {
+			title = id
+		}
+		rules = append(rules, map[string]any{
+			"id": id,
+			"shortDescription": map[string]any{
+				"text": title,
+			},
+		})
+	}
+
 	for _, f := range card.Findings {
 		loc := f.FilePath
 		if loc == "" {
@@ -187,6 +257,10 @@ func GenerateSARIFReport(card types.ConformanceScorecard) ([]byte, error) {
 		if len(f.CodeFlows) > 0 {
 			resObj["codeFlows"] = buildSARIFCodeFlows(f.CodeFlows, loc)
 		}
+		if props := buildSARIFProperties(f.CWE, ""); props != nil {
+			resObj["properties"] = props
+		}
+		addRule(f.ID, f.Title)
 		results = append(results, resObj)
 	}
 
@@ -195,6 +269,7 @@ func GenerateSARIFReport(card types.ConformanceScorecard) ([]byte, error) {
 		if len(c.Nodes) > 0 {
 			uri = c.Nodes[0]
 		}
+		addRule(c.ID, fmt.Sprintf("Dependency cycle (%s)", c.GraphType))
 		results = append(results, map[string]any{
 			"ruleId": c.ID,
 			"level":  sarifLevel(c.Severity),
@@ -212,30 +287,8 @@ func GenerateSARIFReport(card types.ConformanceScorecard) ([]byte, error) {
 		})
 	}
 
-	for _, pt := range card.PenTestResults {
-		if pt.Status != "failed" {
-			continue
-		}
-		uri := pt.Endpoint
-		if uri == "" {
-			uri = "api"
-		}
-		results = append(results, map[string]any{
-			"ruleId": pt.ID,
-			"level":  sarifLevel(pt.Severity),
-			"message": map[string]any{
-				"text": fmt.Sprintf("[pentest] %s: %s", pt.Name, pt.Details),
-			},
-			"locations": []map[string]any{
-				{
-					"physicalLocation": map[string]any{
-						"artifactLocation": map[string]any{"uri": uri},
-						"region":           map[string]any{"startLine": 1},
-					},
-				},
-			},
-		})
-	}
+	results = appendSARIFCheckResults(results, addRule, card.PenTestResults, "pentest")
+	results = appendSARIFCheckResults(results, addRule, card.AbuseResults, "abuse")
 
 	doc := map[string]any{
 		"$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -246,6 +299,7 @@ func GenerateSARIFReport(card types.ConformanceScorecard) ([]byte, error) {
 					"driver": map[string]any{
 						"name":    "conformance-audit",
 						"version": "1.0.0",
+						"rules":   rules,
 					},
 				},
 				"results": results,
@@ -439,6 +493,60 @@ func GenerateHTMLDashboard(card types.ConformanceScorecard, policyRes types.Poli
 		))
 	}
 	b.WriteString("</tbody></table>\n")
+
+	if len(card.AbuseResults) > 0 {
+		b.WriteString("<h2>HTTP Abuse &amp; Resilience Checks</h2>\n")
+		b.WriteString("<table><thead><tr><th>ID</th><th>Check</th><th>Status</th><th>Severity</th><th>CWE</th><th>OWASP</th><th>Endpoint</th><th>Details</th></tr></thead><tbody>\n")
+		for _, ar := range card.AbuseResults {
+			b.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
+				html.EscapeString(ar.ID),
+				html.EscapeString(ar.Name),
+				html.EscapeString(ar.Status),
+				html.EscapeString(string(ar.Severity)),
+				html.EscapeString(ar.CWE),
+				html.EscapeString(ar.OWASP),
+				html.EscapeString(ar.Endpoint),
+				html.EscapeString(ar.Details),
+			))
+		}
+		b.WriteString("</tbody></table>\n")
+	}
+
+	if cov := card.Coverage; cov != nil {
+		b.WriteString("<h2>Coverage &amp; Verification Completeness</h2>\n")
+		b.WriteString(fmt.Sprintf("<table><thead><tr><th>Dynamic Stages Run</th><th>Inventoried Ops</th><th>Non-Public Ops</th><th>Verified Ops</th><th>Operation Coverage</th><th>DAST Tested</th><th>BFLA Tested</th><th>Pen-Test (Pass/Fail/Skip)</th></tr></thead><tbody><tr><td>%v</td><td>%d</td><td>%d</td><td>%d</td><td>%.1f%%</td><td>%d</td><td>%d</td><td>%d / %d / %d</td></tr></tbody></table>\n",
+			cov.DynamicStagesRun,
+			cov.InventoriedOperations,
+			cov.NonPublicOperations,
+			cov.VerifiedOperations,
+			cov.OperationCoverage*100,
+			cov.DASTTestedOperations,
+			cov.BFLATestedOperations,
+			cov.PenTestPassed,
+			cov.PenTestFailed,
+			cov.PenTestSkipped,
+		))
+		if len(cov.UnverifiedOperations) > 0 {
+			b.WriteString("<h3>Unverified Operations</h3><ul>\n")
+			for _, op := range cov.UnverifiedOperations {
+				b.WriteString("<li>" + html.EscapeString(op) + "</li>\n")
+			}
+			b.WriteString("</ul>\n")
+		}
+		if len(cov.SkippedChecks) > 0 {
+			b.WriteString("<h3>Skipped Checks</h3>\n")
+			b.WriteString("<table><thead><tr><th>ID</th><th>Check</th><th>Declared Capability</th><th>Reason</th></tr></thead><tbody>\n")
+			for _, sc := range cov.SkippedChecks {
+				b.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%v</td><td>%s</td></tr>\n",
+					html.EscapeString(sc.ID),
+					html.EscapeString(sc.Name),
+					sc.DeclaredCapability,
+					html.EscapeString(sc.Reason),
+				))
+			}
+			b.WriteString("</tbody></table>\n")
+		}
+	}
 
 	b.WriteString("<h2>Grafana k6 Load Test &amp; Container Memory-Leak Telemetry</h2>\n")
 	if card.LoadTest != nil {

@@ -206,4 +206,179 @@ func TestReportSARIFCodeFlowsAndDashboardEnrichments(t *testing.T) {
 	}
 }
 
+func TestReportSARIFCWERulesAndCoverageDashboard(t *testing.T) {
+	card := types.ConformanceScorecard{
+		TargetName: "api-service",
+		Language:   types.LangGo,
+		Findings: []types.SecurityFinding{
+			{
+				ID:          "sast-sqli-1",
+				Category:    types.CategorySAST,
+				Tool:        "semgrep",
+				Severity:    types.SeverityHigh,
+				Title:       "SQL Injection",
+				Description: "Unsanitized query",
+				FilePath:    "internal/db/repo.go",
+				Line:        42,
+				CWE:         "CWE-89",
+			},
+		},
+		PenTestResults: []types.PenTestCheckResult{
+			{
+				ID:                 "bola-idor-check",
+				Name:               "BOLA / IDOR Check",
+				Status:             "failed",
+				Severity:           types.SeverityCritical,
+				Details:            "User B read User A resource",
+				Endpoint:           "/v1/orders/123",
+				CWE:                "CWE-639",
+				OWASP:              "API1:2023",
+				DeclaredCapability: true,
+			},
+			{
+				ID:                 "bola-idor-check",
+				Name:               "BOLA / IDOR Check",
+				Status:             "failed",
+				Severity:           types.SeverityCritical,
+				Details:            "Duplicate rule check for deduplication",
+				Endpoint:           "/v1/orders/456",
+				CWE:                "CWE-639",
+				OWASP:              "API1:2023",
+				DeclaredCapability: true,
+			},
+			{
+				ID:                 "auth-refresh-token-replay",
+				Name:               "Refresh Replay",
+				Status:             "skipped",
+				Severity:           types.SeverityHigh,
+				Details:            "404 on refresh",
+				DeclaredCapability: true,
+			},
+		},
+		AbuseResults: []types.PenTestCheckResult{
+			{
+				ID:       "abuse-oversized-body-limit",
+				Name:     "Oversized Body Limit",
+				Status:   "failed",
+				Severity: types.SeverityHigh,
+				Details:  "Accepted 50MB payload",
+				Endpoint: "/v1/orders",
+				CWE:      "CWE-770",
+				OWASP:    "API4:2023",
+			},
+			{
+				ID:       "abuse-header-flood",
+				Name:     "Header Flood",
+				Status:   "passed",
+				Severity: types.SeverityMedium,
+				Details:  "Rejected 431",
+				Endpoint: "/v1/orders",
+				CWE:      "CWE-400",
+				OWASP:    "API4:2023",
+			},
+		},
+		Coverage: &types.CoverageSummary{
+			DynamicStagesRun:      true,
+			InventoriedOperations: 4,
+			NonPublicOperations:   3,
+			VerifiedOperations:    2,
+			OperationCoverage:     0.50,
+			DASTTestedOperations:  2,
+			BFLATestedOperations:  1,
+			UnverifiedOperations:  []string{"GET /v1/unverified <img onerror=1>"},
+			PenTestPassed:         0,
+			PenTestFailed:         2,
+			PenTestSkipped:        1,
+			SkippedChecks: []types.SkippedCheckSummary{
+				{
+					ID:                 "auth-refresh-token-replay",
+					Name:               "Refresh Replay",
+					Reason:             "404 on refresh",
+					DeclaredCapability: true,
+				},
+			},
+		},
+	}
+
+	sarifBytes, err := report.GenerateSARIFReport(card)
+	if err != nil {
+		t.Fatalf("GenerateSARIFReport failed: %v", err)
+	}
+
+	var doc struct {
+		Runs []struct {
+			Tool struct {
+				Driver struct {
+					Rules []struct {
+						ID               string `json:"id"`
+						ShortDescription struct {
+							Text string `json:"text"`
+						} `json:"shortDescription"`
+					} `json:"rules"`
+				} `json:"driver"`
+			} `json:"tool"`
+			Results []struct {
+				RuleID     string         `json:"ruleId"`
+				Properties map[string]any `json:"properties"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(sarifBytes, &doc); err != nil {
+		t.Fatalf("unmarshal sarif: %v", err)
+	}
+	if len(doc.Runs) != 1 {
+		t.Fatalf("expected 1 SARIF run, got %d", len(doc.Runs))
+	}
+
+	ruleCounts := map[string]int{}
+	for _, r := range doc.Runs[0].Tool.Driver.Rules {
+		ruleCounts[r.ID]++
+	}
+	for _, expectedID := range []string{"sast-sqli-1", "bola-idor-check", "abuse-oversized-body-limit"} {
+		if ruleCounts[expectedID] != 1 {
+			t.Errorf("expected driver.rules to contain %q exactly once, got count=%d (rules=%+v)", expectedID, ruleCounts[expectedID], doc.Runs[0].Tool.Driver.Rules)
+		}
+	}
+	if ruleCounts["abuse-header-flood"] != 0 || ruleCounts["auth-refresh-token-replay"] != 0 {
+		t.Errorf("expected passed/skipped checks not to be emitted as SARIF rules, got %+v", ruleCounts)
+	}
+
+	var foundBola, foundAbuse bool
+	for _, res := range doc.Runs[0].Results {
+		if res.RuleID == "bola-idor-check" {
+			foundBola = true
+			if res.Properties["cwe"] != "CWE-639" || res.Properties["owasp"] != "API1:2023" {
+				t.Errorf("expected bola properties cwe=CWE-639 owasp=API1:2023, got %+v", res.Properties)
+			}
+		}
+		if res.RuleID == "abuse-oversized-body-limit" {
+			foundAbuse = true
+			if res.Properties["cwe"] != "CWE-770" || res.Properties["owasp"] != "API4:2023" {
+				t.Errorf("expected abuse properties cwe=CWE-770 owasp=API4:2023, got %+v", res.Properties)
+			}
+		}
+		if res.RuleID == "abuse-header-flood" {
+			t.Errorf("expected passed abuse check not to be in SARIF results")
+		}
+	}
+	if !foundBola || !foundAbuse {
+		t.Fatalf("expected both failed pentest and failed abuse results in SARIF, foundBola=%v foundAbuse=%v", foundBola, foundAbuse)
+	}
+
+	htmlStr := report.GenerateHTMLDashboard(card, policy.EvaluateSecurityPolicy(card, policy.StrictSecurityPolicy()))
+	if strings.Contains(htmlStr, "<img onerror=1>") {
+		t.Fatalf("expected raw <img tag to be HTML-escaped in dashboard")
+	}
+	for _, want := range []string{
+		"Coverage &amp; Verification Completeness",
+		"GET /v1/unverified &lt;img onerror=1&gt;",
+		"Skipped Checks",
+		"HTTP Abuse &amp; Resilience Checks",
+	} {
+		if !strings.Contains(htmlStr, want) {
+			t.Errorf("expected dashboard HTML to contain %q", want)
+		}
+	}
+}
+
 

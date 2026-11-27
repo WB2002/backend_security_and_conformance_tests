@@ -34,6 +34,8 @@ const (
 	CategorySupplyChain  FindingCategory = "supply-chain"
 	CategoryResourceLeak FindingCategory = "resource-leak"
 	CategoryArchitecture FindingCategory = "architecture"
+	CategoryRuntime      FindingCategory = "runtime"
+	CategoryAbuse        FindingCategory = "abuse"
 )
 
 type EndpointSpec struct {
@@ -228,12 +230,54 @@ type DependencyGraph struct {
 }
 
 type PenTestCheckResult struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Status   string   `json:"status"` // "passed", "failed", "skipped"
-	Severity Severity `json:"severity"`
-	Details  string   `json:"details,omitempty"`
-	Endpoint string   `json:"endpoint,omitempty"`
+	ID                 string   `json:"id"`
+	Name               string   `json:"name"`
+	Status             string   `json:"status"` // "passed", "failed", "skipped"
+	Severity           Severity `json:"severity"`
+	Details            string   `json:"details,omitempty"`
+	Endpoint           string   `json:"endpoint,omitempty"`
+	CWE                string   `json:"cwe,omitempty"`
+	OWASP              string   `json:"owasp,omitempty"`
+	DeclaredCapability bool     `json:"declaredCapability,omitempty"`
+}
+
+type APIOperation struct {
+	Method       string   `json:"method"`
+	PathTemplate string   `json:"pathTemplate"`
+	ConcretePath string   `json:"concretePath,omitempty"`
+	Sources      []string `json:"sources,omitempty"`
+	Public       bool     `json:"public,omitempty"`
+	Admin        bool     `json:"admin,omitempty"`
+	FilePath     string   `json:"filePath,omitempty"`
+	Line         int      `json:"line,omitempty"`
+}
+
+type APIInventory struct {
+	Operations    []APIOperation `json:"operations"`
+	OpenAPISource string         `json:"openApiSource,omitempty"`
+	OpenAPILoaded bool           `json:"openApiLoaded"`
+}
+
+type SkippedCheckSummary struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	Reason             string `json:"reason"`
+	DeclaredCapability bool   `json:"declaredCapability,omitempty"`
+}
+
+type CoverageSummary struct {
+	DynamicStagesRun      bool                  `json:"dynamicStagesRun"`
+	InventoriedOperations int                   `json:"inventoriedOperations"`
+	NonPublicOperations   int                   `json:"nonPublicOperations"`
+	VerifiedOperations    int                   `json:"verifiedOperations"`
+	OperationCoverage     float64               `json:"operationCoverage"`
+	DASTTestedOperations  int                   `json:"dastTestedOperations"`
+	BFLATestedOperations  int                   `json:"bflaTestedOperations"`
+	UnverifiedOperations  []string              `json:"unverifiedOperations,omitempty"`
+	PenTestPassed         int                   `json:"penTestPassed"`
+	PenTestFailed         int                   `json:"penTestFailed"`
+	PenTestSkipped        int                   `json:"penTestSkipped"`
+	SkippedChecks         []SkippedCheckSummary `json:"skippedChecks,omitempty"`
 }
 
 type LoadTestSummary struct {
@@ -305,6 +349,10 @@ type SecurityPolicy struct {
 	FailOnLayerViolation          bool    `json:"failOnLayerViolation"`
 	FailOnUnprotectedRoute        bool    `json:"failOnUnprotectedRoute"`
 	FailOnShadowRoute             bool    `json:"failOnShadowRoute"`
+	FailOnGhostRoute              bool    `json:"failOnGhostRoute"`
+	FailOnDeclaredCapabilitySkip  bool    `json:"failOnDeclaredCapabilitySkip"`
+	MinOperationCoverage          float64 `json:"minOperationCoverage"`
+	MaxAbuseFailures              int     `json:"maxAbuseFailures"`
 	MaxCriticalFindings           int     `json:"maxCriticalFindings"`
 	MaxHighFindings               int     `json:"maxHighFindings"`
 	MaxMalwareFindings            int     `json:"maxMalwareFindings"`
@@ -344,6 +392,8 @@ type ConformanceScorecard struct {
 	SourceGraph      DependencyGraph      `json:"sourceGraph"`
 	PackageGraph     DependencyGraph      `json:"packageGraph"`
 	PenTestResults   []PenTestCheckResult `json:"penTestResults"`
+	AbuseResults     []PenTestCheckResult `json:"abuseResults,omitempty"`
+	Coverage         *CoverageSummary     `json:"coverage,omitempty"`
 	LoadTest         *LoadTestSummary     `json:"loadTest,omitempty"`
 	MemoryAnalysis   *MemoryLeakAnalysis  `json:"memoryAnalysis,omitempty"`
 	EgressViolations []EgressViolation    `json:"egressViolations,omitempty"`
