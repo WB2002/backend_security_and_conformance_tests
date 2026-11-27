@@ -33,5 +33,5 @@ jobs:
       - name: Build conformance-audit binary
         run: CGO_ENABLED=0 go build -o ./bin/conformance-audit ./cmd/conformance-audit
 
-      - name: Dogfood supplychain and source-graph self-audit
-        run: ./bin/conformance-audit --target . --stages supplychain,source-graph --mode local --output reports
+      - name: Dogfood supplychain, source-graph, and leak-sast self-audit
+        run: ./bin/conformance-audit --target . --stages supplychain,source-graph,leak-sast --mode local --output reports

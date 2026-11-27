@@ -27,7 +27,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/abuse"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/graph"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/inventory"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/load"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/manifest"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/pentest"
@@ -263,6 +265,8 @@ func FetchExternal(u string) error {
 
 		var mu sync.Mutex
 		usersRole := make(map[string]string)
+		usersPass := make(map[string]string)
+		var capturedCanaryPw string
 		seq := 0
 
 		vulnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -304,25 +308,35 @@ func FetchExternal(u string) error {
 			case r.URL.Path == "/auth/register":
 				// Vulnerable to duplicate-201 TOCTOU (no uniqueness check) AND silent DB mass-assignment (empty 201 body)
 				email, _ := body["email"].(string)
+				pass, _ := body["password"].(string)
 				role, _ := body["role"].(string)
 				if role == "" {
 					role = "user"
 				}
 				mu.Lock()
 				usersRole[email] = role
+				usersPass[email] = pass
+				if strings.HasPrefix(email, "pentest-a-") && capturedCanaryPw == "" {
+					capturedCanaryPw = pass
+				}
 				mu.Unlock()
 				w.WriteHeader(http.StatusCreated)
 			case r.URL.Path == "/auth/login":
-				// Vulnerable to SQLi login bypass and XFF rate-limit spoofing (never returns 429)
+				// Vulnerable to oversized body acceptance, SQLi login bypass, and XFF rate-limit spoofing (never returns 429)
+				if _, hasPadding := body["padding"]; hasPadding {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"accepted":true}`))
+					return
+				}
 				email, _ := body["email"].(string)
 				pass, _ := body["password"].(string)
 				isSQLi := strings.Contains(email, "' OR '1'='1")
 				mu.Lock()
-				_, exists := usersRole[email]
+				expectedPass, exists := usersPass[email]
 				seq++
 				sid := fmt.Sprintf("sess-%d", seq)
 				mu.Unlock()
-				if !isSQLi && (!exists || pass != "Password123!") {
+				if !isSQLi && (!exists || pass != expectedPass) {
 					w.WriteHeader(http.StatusUnauthorized)
 					return
 				}
@@ -383,7 +397,11 @@ func FetchExternal(u string) error {
 					role = "user"
 				}
 				w.WriteHeader(http.StatusOK)
-				_ = json.NewEncoder(w).Encode(map[string]any{"id": sub, "role": role})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":           sub,
+					"role":         role,
+					"passwordHash": "$2b$10$leakedpasswordhash0123456789",
+				})
 			case r.URL.Path == "/admin":
 				tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 				_, claims, _, ok := decodeJWTParts(tok)
@@ -478,22 +496,76 @@ func FetchExternal(u string) error {
 
 		ctrlSrc, _ := os.ReadFile(filepath.Join(repoDir, "internal/controllers/orders.go"))
 		dbSrc, _ := os.ReadFile(filepath.Join(repoDir, "internal/db/store.go"))
+		sourceFiles := map[string]string{
+			"internal/controllers/orders.go": string(ctrlSrc),
+			"internal/db/store.go":           string(dbSrc),
+		}
+		openAPIDoc := []byte(`{"openapi":"3.0.0","paths":{"/health":{"get":{}},"/orders":{"post":{}},"/legacy/export":{"delete":{}}}}`)
 		archGraph, archFindings := graph.AnalyzeArchitectureAndRouteFlows(
 			repoDir,
-			map[string]string{
-				"internal/controllers/orders.go": string(ctrlSrc),
-				"internal/db/store.go":           string(dbSrc),
-			},
+			sourceFiles,
 			analyzedSrc,
 			m.Architecture,
-			[]byte(`{"openapi":"3.0.0","paths":{"/health":{"get":{}},"/orders":{"post":{}}}}`),
+			openAPIDoc,
 		)
 		analyzedSrc = archGraph
 		allFindings = append(allFindings, archFindings...)
 
-		ptResults, err := pentest.RunAutomatedPenTestSuite(context.Background(), vulnSrv.URL, m, canary.Port())
+		inv := inventory.BuildInventory(m, openAPIDoc, "openapi.json", sourceFiles)
+
+		ptOutcome, err := pentest.RunAutomatedPenTestSuiteWithOptions(context.Background(), pentest.PenTestOptions{
+			BaseURL:       vulnSrv.URL,
+			Manifest:      m,
+			CanaryPort:    canary.Port(),
+			ContainerName: "poisoned-api-container",
+			Inventory:     &inv,
+			ExecCommand: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				mu.Lock()
+				leakedPw := capturedCanaryPw
+				mu.Unlock()
+				return []byte("DEBUG login attempt password=" + leakedPw + "\n"), nil
+			},
+		})
 		if err != nil {
 			t.Fatalf("pentest suite error: %v", err)
+		}
+		ptResults := ptOutcome.Results
+
+		containerJSON := []byte(`[{
+			"Id": "cont-poisoned",
+			"Image": "sha256:poisonedimg",
+			"Config": {"User": "root"},
+			"HostConfig": {"Privileged": true, "NetworkMode": "host", "ReadonlyRootfs": false}
+		}]`)
+		imageJSON := []byte(`[{
+			"Id": "sha256:poisonedimg",
+			"Config": {"Env": ["JWT_SECRET=baked-in-image-secret"]}
+		}]`)
+		postureFindings, err := pentest.InspectContainerPosture(context.Background(), "poisoned-api-container", func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "docker" && len(args) >= 2 && args[0] == "inspect" {
+				return containerJSON, nil
+			}
+			if name == "docker" && len(args) >= 3 && args[0] == "image" && args[1] == "inspect" {
+				return imageJSON, nil
+			}
+			return nil, fmt.Errorf("unexpected command: %s %v", name, args)
+		})
+		if err != nil {
+			t.Fatalf("container posture inspection error: %v", err)
+		}
+		allFindings = append(allFindings, postureFindings...)
+
+		abuseResults, err := abuse.RunAbuseSuite(context.Background(), abuse.AbuseOptions{
+			BaseURL:               vulnSrv.URL,
+			Manifest:              m,
+			OversizedBodyBytes:    2 << 20,
+			ArrayBombElements:     2000,
+			SlowlorisConnections:  4,
+			SlowlorisHoldDuration: 150 * time.Millisecond,
+			AccountBurstCount:     8,
+		})
+		if err != nil {
+			t.Fatalf("abuse suite error: %v", err)
 		}
 
 		const mib = 1024 * 1024
@@ -525,11 +597,17 @@ func FetchExternal(u string) error {
 			SourceGraph:    analyzedSrc,
 			PackageGraph:   analyzedPkg,
 			PenTestResults: ptResults,
+			AbuseResults:   abuseResults,
 			MemoryAnalysis: &memLeak,
 		}
 		polRes := policy.EvaluateSecurityPolicy(card, policy.StrictSecurityPolicy())
 		if polRes.Passed {
 			t.Fatalf("expected poisoned/vulnerable target to fail security policy, got Passed=true")
+		}
+		for _, wantSub := range []string{"ghost route", "pen-test failures", "abuse-suite failures"} {
+			if !slices.ContainsFunc(polRes.Violations, func(v string) bool { return strings.Contains(v, wantSub) }) {
+				t.Fatalf("expected policy violation containing %q, got %v", wantSub, polRes.Violations)
+			}
 		}
 
 		var hasMalware, hasSupplyChain bool
@@ -552,6 +630,8 @@ func FetchExternal(u string) error {
 			"supplychain-malicious-lifecycle-hook",
 			"supplychain-lockfile-integrity",
 			"leak-go-unclosed-resp-body",
+			"container-posture-privileged",
+			"container-posture-root-user",
 		} {
 			if !slices.Contains(findingIDs, wantID) {
 				t.Fatalf("expected finding ID %q in %v", wantID, findingIDs)
@@ -565,8 +645,9 @@ func FetchExternal(u string) error {
 			t.Fatalf("expected at least one architecture LayerViolation, got none")
 		}
 		if !slices.ContainsFunc(card.SourceGraph.RouteFindings, func(rf types.RouteGuardFinding) bool { return rf.Kind == "unprotected-route" }) ||
-			!slices.ContainsFunc(card.SourceGraph.RouteFindings, func(rf types.RouteGuardFinding) bool { return rf.Kind == "shadow-route" }) {
-			t.Fatalf("expected both unprotected-route and shadow-route findings, got %+v", card.SourceGraph.RouteFindings)
+			!slices.ContainsFunc(card.SourceGraph.RouteFindings, func(rf types.RouteGuardFinding) bool { return rf.Kind == "shadow-route" }) ||
+			!slices.ContainsFunc(card.SourceGraph.RouteFindings, func(rf types.RouteGuardFinding) bool { return rf.Kind == "ghost-route" }) {
+			t.Fatalf("expected unprotected-route, shadow-route, and ghost-route findings, got %+v", card.SourceGraph.RouteFindings)
 		}
 
 		var failedChecks []string
@@ -579,8 +660,8 @@ func FetchExternal(u string) error {
 				}
 			}
 		}
-		if len(failedChecks) < 12 {
-			t.Fatalf("expected >= 12 failed pen-test checks, got %d (%v)", len(failedChecks), failedChecks)
+		if len(failedChecks) < 14 {
+			t.Fatalf("expected >= 14 failed pen-test checks, got %d (%v)", len(failedChecks), failedChecks)
 		}
 		for _, mustFail := range []string{
 			"jwt-alg-none",
@@ -595,9 +676,26 @@ func FetchExternal(u string) error {
 			"exposed-debug-and-backdoor-paths",
 			"http-security-headers-and-cookies",
 			"rate-limit-xff-spoofing",
+			"excessive-data-exposure",
+			"container-log-secret-leakage",
 		} {
 			if !slices.Contains(failedChecks, mustFail) {
 				t.Fatalf("expected pen-test check %q to fail, got failed=%v", mustFail, failedChecks)
+			}
+		}
+		var failedAbuse []string
+		for _, ar := range abuseResults {
+			if ar.Status == "failed" {
+				failedAbuse = append(failedAbuse, ar.ID)
+			}
+		}
+		for _, mustFailAbuse := range []string{
+			"abuse-oversized-body-limit",
+			"abuse-json-array-key-bomb",
+			"abuse-account-lockout-throttling",
+		} {
+			if !slices.Contains(failedAbuse, mustFailAbuse) {
+				t.Fatalf("expected abuse check %q to fail, got failed=%v", mustFailAbuse, failedAbuse)
 			}
 		}
 		if !strings.Contains(jwtConfusionDetails, "JWKS") {
@@ -710,7 +808,32 @@ func Verify(tok string) bool {
 		refreshStore := make(map[string]*refreshRec)
 		items := make(map[string]string) // itemID -> ownerEmail
 		failedLoginByIP := make(map[string]int)
+		failedLoginByEmail := make(map[string]int)
 		seq := 0
+
+		const hardenedOpenAPISpec = `{
+			"openapi": "3.0.0",
+			"info": {"title": "Hardened Reference API", "version": "1.0.0"},
+			"paths": {
+				"/health": {"get": {"responses": {"200": {"description": "ok"}}}},
+				"/auth/register": {"post": {"responses": {"201": {"description": "created"}}}},
+				"/auth/login": {"post": {"responses": {"200": {"description": "ok"}}}},
+				"/auth/refresh": {"post": {"responses": {"200": {"description": "ok"}}}},
+				"/auth/me": {"get": {"responses": {"200": {"description": "ok"}}}},
+				"/admin": {"get": {"responses": {"200": {"description": "ok"}}}},
+				"/items": {
+					"get": {"responses": {"200": {"description": "ok"}}},
+					"post": {"responses": {"201": {"description": "created"}}}
+				},
+				"/items/{id}": {
+					"get": {"responses": {"200": {"description": "ok"}}},
+					"put": {"responses": {"200": {"description": "ok"}}},
+					"patch": {"responses": {"200": {"description": "ok"}}},
+					"delete": {"responses": {"200": {"description": "ok"}}}
+				},
+				"/webhook": {"post": {"responses": {"200": {"description": "ok"}}}}
+			}
+		}`
 
 		ssrfClient := &http.Client{
 			Timeout: 2 * time.Second,
@@ -763,7 +886,7 @@ func Verify(tok string) bool {
 			})
 		}
 
-		hardenedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hardenedSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("X-Frame-Options", "DENY")
 			if origin := r.Header.Get("Origin"); origin == allowedOrigin {
@@ -774,10 +897,19 @@ func Verify(tok string) bool {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			}
 
 			var body map[string]any
 			if r.Body != nil && strings.Contains(r.Header.Get("Content-Type"), "application/json") {
 				if decErr := json.NewDecoder(r.Body).Decode(&body); decErr != nil {
+					var maxErr *http.MaxBytesError
+					if errors.As(decErr, &maxErr) {
+						w.Header().Set("Connection", "close")
+						w.WriteHeader(http.StatusRequestEntityTooLarge)
+						return
+					}
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusBadRequest)
 					_, _ = w.Write([]byte(`{"error":"invalid json"}`))
@@ -789,6 +921,10 @@ func Verify(tok string) bool {
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/openapi.json" && r.Method == http.MethodGet:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(hardenedOpenAPISpec))
 			case r.URL.Path == "/auth/register" && r.Method == http.MethodPost:
 				email, okE := body["email"].(string)
 				pass, okP := body["password"].(string)
@@ -816,7 +952,7 @@ func Verify(tok string) bool {
 				pass, okP := body["password"].(string)
 
 				mu.Lock()
-				if failedLoginByIP[remoteHost] >= 6 {
+				if failedLoginByIP[remoteHost] >= 6 || (okE && email != "" && failedLoginByEmail[email] >= 6) {
 					mu.Unlock()
 					w.WriteHeader(http.StatusTooManyRequests)
 					return
@@ -824,15 +960,21 @@ func Verify(tok string) bool {
 				rec, exists := users[email]
 				if !okE || !okP || !exists || rec.Password != pass {
 					failedLoginByIP[remoteHost]++
-					attempts := failedLoginByIP[remoteHost]
+					ipAttempts := failedLoginByIP[remoteHost]
+					var acctAttempts int
+					if okE && email != "" {
+						failedLoginByEmail[email]++
+						acctAttempts = failedLoginByEmail[email]
+					}
 					mu.Unlock()
-					if attempts >= 6 {
+					if ipAttempts >= 6 || acctAttempts >= 6 {
 						w.WriteHeader(http.StatusTooManyRequests)
 						return
 					}
 					w.WriteHeader(http.StatusUnauthorized)
 					return
 				}
+				failedLoginByEmail[email] = 0
 				seq++
 				ref := fmt.Sprintf("ref-%d", seq)
 				csrfVal := fmt.Sprintf("csrf-%d", seq)
@@ -901,6 +1043,14 @@ func Verify(tok string) bool {
 					return
 				}
 				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/items" && r.Method == http.MethodGet:
+				if _, ok := verifyJWT(r.Header.Get("Authorization")); !ok {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`[]`))
 			case r.URL.Path == "/items" && r.Method == http.MethodPost:
 				email, ok := verifyJWT(r.Header.Get("Authorization"))
 				if !ok {
@@ -969,11 +1119,14 @@ func Verify(tok string) bool {
 				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
+		hardenedSrv.Config.ReadHeaderTimeout = 2 * time.Second
+		hardenedSrv.Start()
 		defer hardenedSrv.Close()
 
 		m, err := manifest.ParseAndValidateManifest([]byte(`{
 			"name": "hardened-reference-target",
 			"language": "go",
+			"openapiUrl": "/openapi.json",
 			"capabilities": {
 				"health": { "method": "GET", "path": "/health" },
 				"auth": {
@@ -1017,17 +1170,37 @@ func Verify(tok string) bool {
 			t.Fatalf("expected 0 source cycles on hardened repo, got %+v", analyzedSrc.Cycles)
 		}
 
-		ptResults, err := pentest.RunAutomatedPenTestSuite(context.Background(), hardenedSrv.URL, m, canary.Port())
+		openAPIDoc, openAPISource, configuredMissing, err := inventory.LoadOpenAPISpec(context.Background(), inventory.LoadOpenAPIOptions{
+			TargetDir:     repoDir,
+			BaseURL:       hardenedSrv.URL,
+			ConfiguredURL: m.OpenAPIURL,
+		})
+		if err != nil || configuredMissing || len(openAPIDoc) == 0 {
+			t.Fatalf("expected OpenAPI spec loaded from %s, got err=%v missing=%v len=%d", m.OpenAPIURL, err, configuredMissing, len(openAPIDoc))
+		}
+		inv := inventory.BuildInventory(m, openAPIDoc, openAPISource, nil)
+		if !inv.OpenAPILoaded || len(inv.Operations) == 0 {
+			t.Fatalf("expected populated inventory with OpenAPI operations, got %+v", inv)
+		}
+
+		ptOutcome, err := pentest.RunAutomatedPenTestSuiteWithOptions(context.Background(), pentest.PenTestOptions{
+			BaseURL:    hardenedSrv.URL,
+			Manifest:   m,
+			CanaryPort: canary.Port(),
+			TargetDir:  repoDir,
+			Inventory:  &inv,
+		})
 		if err != nil {
 			t.Fatalf("pentest suite error: %v", err)
 		}
-		if len(ptResults) != 23 {
-			t.Fatalf("expected 23 pen-test checks, got %d: %+v", len(ptResults), ptResults)
+		ptResults := ptOutcome.Results
+		if len(ptResults) != 25 {
+			t.Fatalf("expected 25 pen-test checks, got %d: %+v", len(ptResults), ptResults)
 		}
 		expectedSkipped := map[string]bool{
 			"graphql-introspection-batch-depth":   true,
 			"multipart-upload-polyglot-traversal": true,
-			"openapi-bfla-matrix":                 true,
+			"container-log-secret-leakage":        true,
 		}
 		for _, pt := range ptResults {
 			if expectedSkipped[pt.ID] {
@@ -1039,6 +1212,80 @@ func Verify(tok string) bool {
 			if pt.Status != "passed" {
 				t.Fatalf("expected pen-test check to pass on hardened reference target, got %+v", pt)
 			}
+		}
+
+		abuseResults, err := abuse.RunAbuseSuite(context.Background(), abuse.AbuseOptions{
+			BaseURL:               hardenedSrv.URL,
+			Manifest:              m,
+			OversizedBodyBytes:    2 << 20,
+			ArrayBombElements:     2000,
+			SlowlorisConnections:  8,
+			SlowlorisHoldDuration: 200 * time.Millisecond,
+			AccountBurstCount:     10,
+		})
+		if err != nil {
+			t.Fatalf("abuse suite error: %v", err)
+		}
+		if len(abuseResults) != 4 {
+			t.Fatalf("expected 4 abuse checks, got %d", len(abuseResults))
+		}
+		for _, ar := range abuseResults {
+			if ar.Status != "passed" {
+				t.Fatalf("expected abuse check to pass on hardened reference target, got %+v", ar)
+			}
+		}
+
+		verifiedMap := make(map[string]bool, len(ptOutcome.VerifiedOperationIDs))
+		for _, opID := range ptOutcome.VerifiedOperationIDs {
+			verifiedMap[opID] = true
+		}
+		nonPublicCount := 0
+		verifiedCount := 0
+		var unverifiedOps []string
+		for _, op := range inv.Operations {
+			if !op.Public {
+				nonPublicCount++
+			}
+			opKey := inventory.OperationKey(op.Method, op.PathTemplate)
+			if verifiedMap[opKey] {
+				verifiedCount++
+			} else {
+				unverifiedOps = append(unverifiedOps, opKey)
+			}
+		}
+		var ptPassed, ptFailed, ptSkipped int
+		var skippedChecks []types.SkippedCheckSummary
+		for _, pt := range ptResults {
+			switch pt.Status {
+			case "passed":
+				ptPassed++
+			case "failed":
+				ptFailed++
+			case "skipped":
+				ptSkipped++
+				skippedChecks = append(skippedChecks, types.SkippedCheckSummary{
+					ID:                 pt.ID,
+					Name:               pt.Name,
+					Reason:             pt.Details,
+					DeclaredCapability: pt.DeclaredCapability,
+				})
+			}
+		}
+		cov := &types.CoverageSummary{
+			DynamicStagesRun:      true,
+			InventoriedOperations: len(inv.Operations),
+			NonPublicOperations:   nonPublicCount,
+			VerifiedOperations:    verifiedCount,
+			OperationCoverage:     float64(verifiedCount) / float64(len(inv.Operations)),
+			BFLATestedOperations:  ptOutcome.BFLATestedCount,
+			UnverifiedOperations:  unverifiedOps,
+			PenTestPassed:         ptPassed,
+			PenTestFailed:         ptFailed,
+			PenTestSkipped:        ptSkipped,
+			SkippedChecks:         skippedChecks,
+		}
+		if cov.OperationCoverage < 0.80 {
+			t.Fatalf("expected operation coverage >= 0.80 on hardened target, got %.2f (unverified=%v)", cov.OperationCoverage, cov.UnverifiedOperations)
 		}
 		if len(canary.Hits()) != 0 {
 			t.Fatalf("expected 0 SSRF canary hits on hardened target, got %+v", canary.Hits())
@@ -1085,6 +1332,8 @@ func Verify(tok string) bool {
 			SourceGraph:    analyzedSrc,
 			PackageGraph:   analyzedPkg,
 			PenTestResults: ptResults,
+			AbuseResults:   abuseResults,
+			Coverage:       cov,
 			MemoryAnalysis: &healthyMem,
 		}
 		polRes := policy.EvaluateSecurityPolicy(card, policy.StrictSecurityPolicy())
@@ -1094,8 +1343,9 @@ func Verify(tok string) bool {
 
 		paths := assertReportBundleAndChecksum(t, t.TempDir(), card, polRes)
 		htmlBytes, _ := os.ReadFile(paths.HTMLPath)
-		if !strings.Contains(string(htmlBytes), "PASSED") || !strings.Contains(string(htmlBytes), "Content-Security-Policy") {
-			t.Fatalf("expected hardened dashboard HTML to contain PASSED badge and CSP meta tag")
+		if !strings.Contains(string(htmlBytes), "PASSED") || !strings.Contains(string(htmlBytes), "Content-Security-Policy") ||
+			!strings.Contains(string(htmlBytes), "Coverage") || !strings.Contains(string(htmlBytes), "HTTP Abuse") {
+			t.Fatalf("expected hardened dashboard HTML to contain PASSED badge, CSP meta tag, Coverage, and HTTP Abuse sections")
 		}
 	})
 }

@@ -5,20 +5,21 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"io/fs"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/abuse"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/config"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/dast"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/graph"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/inventory"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/load"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/manifest"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/pentest"
@@ -124,7 +125,7 @@ func shouldMonitorEgress(stages []string, pid int, container string) bool {
 	if pid <= 0 && strings.TrimSpace(container) == "" {
 		return false
 	}
-	return stageEnabled(stages, "dast") || stageEnabled(stages, "pentest") || stageEnabled(stages, "load")
+	return stageEnabled(stages, "dast") || stageEnabled(stages, "pentest") || stageEnabled(stages, "abuse") || stageEnabled(stages, "load")
 }
 
 func collectAllowedEgressHosts(baseURL string, cfg config.ConformanceConfig) []string {
@@ -204,96 +205,140 @@ func collectSourceFiles(targetDir string, lang types.BoilerplateLanguage) map[st
 	return files
 }
 
-const maxOpenAPIDocBytes = 2 * 1024 * 1024
-
-func isSubpath(baseDir, targetPath string) bool {
-	rel, err := filepath.Rel(baseDir, targetPath)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-func readContainedRegularFile(targetDir, relPath string, maxBytes int64) ([]byte, bool) {
-	if strings.TrimSpace(targetDir) == "" || strings.TrimSpace(relPath) == "" {
-		return nil, false
-	}
-	absTarget, err := filepath.Abs(targetDir)
-	if err != nil {
-		return nil, false
-	}
-	resolvedTarget, err := filepath.EvalSymlinks(absTarget)
-	if err != nil {
-		return nil, false
-	}
-
-	cleanedRel := strings.TrimLeft(strings.TrimSpace(relPath), "/\\")
-	if cleanedRel == "" {
-		return nil, false
-	}
-	absCand, err := filepath.Abs(filepath.Join(resolvedTarget, filepath.FromSlash(cleanedRel)))
-	if err != nil || !isSubpath(resolvedTarget, absCand) {
-		return nil, false
-	}
-
-	resolvedCand, err := filepath.EvalSymlinks(absCand)
-	if err != nil || !isSubpath(resolvedTarget, resolvedCand) {
-		return nil, false
-	}
-
-	info, err := os.Stat(resolvedCand)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, false
-	}
-
-	f, err := os.Open(resolvedCand)
-	if err != nil {
-		return nil, false
-	}
-	defer f.Close()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil || len(data) == 0 {
-		return nil, false
-	}
-	return data, true
-}
-
 func loadOpenAPIDoc(ctx context.Context, targetDir, baseURL, openAPIURL string) []byte {
-	trimmed := strings.TrimSpace(openAPIURL)
-	if trimmed != "" && !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
-		if data, ok := readContainedRegularFile(targetDir, trimmed, maxOpenAPIDocBytes); ok {
-			return data
-		}
+	doc, _, _, err := inventory.LoadOpenAPISpec(ctx, inventory.LoadOpenAPIOptions{
+		TargetDir:     targetDir,
+		BaseURL:       baseURL,
+		ConfiguredURL: openAPIURL,
+	})
+	if err != nil {
+		return nil
 	}
-	for _, rel := range []string{"openapi.json", "openapi.yaml", "openapi.yml", "swagger.json", "docs/openapi.json"} {
-		if data, ok := readContainedRegularFile(targetDir, rel, maxOpenAPIDocBytes); ok {
-			return data
+	return doc
+}
+
+func acquireDASTBearerToken(baseURL string, m types.BoilerplateManifest, stageErrors *[]string) string {
+	if m.Capabilities.Auth == nil {
+		return ""
+	}
+	tok, err := pentest.AcquireBearerToken(baseURL, m)
+	if err != nil {
+		if stageErrors != nil {
+			*stageErrors = append(*stageErrors, fmt.Sprintf("DAST stage authentication setup error: %v", err))
+		}
+		return ""
+	}
+	return tok
+}
+
+func normalizeCoverageOpKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) >= 2 {
+		return inventory.OperationKey(fields[0], fields[1])
+	}
+	return trimmed
+}
+
+func buildCoverageSummary(inv types.APIInventory, dastTested []string, ptOutcome pentest.PenTestSuiteOutcome, dynamicStagesRun bool) *types.CoverageSummary {
+	dastSet := make(map[string]bool, len(dastTested))
+	verifiedSet := make(map[string]bool, len(dastTested)+len(ptOutcome.VerifiedOperationIDs))
+	verifiedPaths := make(map[string]bool, len(dastTested)+len(ptOutcome.VerifiedOperationIDs))
+
+	recordKey := func(raw string, trackDAST bool) {
+		key := normalizeCoverageOpKey(raw)
+		if key == "" {
+			return
+		}
+		if trackDAST {
+			dastSet[key] = true
+		}
+		verifiedSet[key] = true
+		if fields := strings.Fields(key); len(fields) >= 2 {
+			verifiedPaths[fields[1]] = true
 		}
 	}
 
-	remote := resolveEndpointURL(baseURL, trimmed)
-	if !strings.HasPrefix(remote, "http://") && !strings.HasPrefix(remote, "https://") {
-		return nil
+	for _, op := range dastTested {
+		recordKey(op, true)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remote, nil)
-	if err != nil {
-		return nil
+	for _, op := range ptOutcome.VerifiedOperationIDs {
+		recordKey(op, false)
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
+
+	seenInvOps := make(map[string]bool, len(inv.Operations))
+	inventoried := 0
+	nonPublic := 0
+	verified := 0
+	var unverified []string
+
+	for _, op := range inv.Operations {
+		key := inventory.OperationKey(op.Method, op.PathTemplate)
+		if seenInvOps[key] {
+			continue
+		}
+		seenInvOps[key] = true
+		inventoried++
+		if !op.Public {
+			nonPublic++
+		}
+		isVerified := verifiedSet[key]
+		if !isVerified && strings.EqualFold(strings.TrimSpace(op.Method), "ANY") {
+			isVerified = verifiedPaths[inventory.CanonicalPathTemplate(op.PathTemplate)]
+		}
+		if isVerified {
+			verified++
+		} else {
+			unverified = append(unverified, key)
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil
+	sort.Strings(unverified)
+
+	var opCoverage float64
+	if inventoried > 0 {
+		opCoverage = float64(verified) / float64(inventoried)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenAPIDocBytes))
-	if err != nil {
-		return nil
+
+	var passed, failed, skipped int
+	var skippedChecks []types.SkippedCheckSummary
+	for _, pt := range ptOutcome.Results {
+		switch pt.Status {
+		case "passed":
+			passed++
+		case "failed":
+			failed++
+		case "skipped":
+			skipped++
+			reason := strings.TrimSpace(pt.Details)
+			if reason == "" {
+				reason = "Capability not configured or prerequisite unavailable"
+			}
+			skippedChecks = append(skippedChecks, types.SkippedCheckSummary{
+				ID:                 pt.ID,
+				Name:               pt.Name,
+				Reason:             reason,
+				DeclaredCapability: pt.DeclaredCapability,
+			})
+		}
 	}
-	return data
+
+	return &types.CoverageSummary{
+		DynamicStagesRun:      dynamicStagesRun,
+		InventoriedOperations: inventoried,
+		NonPublicOperations:   nonPublic,
+		VerifiedOperations:    verified,
+		OperationCoverage:     opCoverage,
+		DASTTestedOperations:  len(dastSet),
+		BFLATestedOperations:  ptOutcome.BFLATestedCount,
+		UnverifiedOperations:  unverified,
+		PenTestPassed:         passed,
+		PenTestFailed:         failed,
+		PenTestSkipped:        skipped,
+		SkippedChecks:         skippedChecks,
+	}
 }
 
 func runGraphAndArchitectureStage(
@@ -304,6 +349,29 @@ func runGraphAndArchitectureStage(
 	stages []string,
 	execMode runner.ExecutionMode,
 	onlineEnrich bool,
+	card *types.ConformanceScorecard,
+	stageErrors *[]string,
+) {
+	var openAPIDoc []byte
+	var files map[string]string
+	if stageEnabled(stages, "graph") || stageEnabled(stages, "source-graph") {
+		openAPIDoc = loadOpenAPIDoc(ctx, targetDir, baseURL, m.OpenAPIURL)
+		if m.Architecture != nil || len(openAPIDoc) > 0 {
+			files = collectSourceFiles(targetDir, m.Language)
+		}
+	}
+	runGraphAndArchitectureStageWithInputs(ctx, targetDir, m, stages, execMode, onlineEnrich, openAPIDoc, files, card, stageErrors)
+}
+
+func runGraphAndArchitectureStageWithInputs(
+	ctx context.Context,
+	targetDir string,
+	m types.BoilerplateManifest,
+	stages []string,
+	execMode runner.ExecutionMode,
+	onlineEnrich bool,
+	openAPIDoc []byte,
+	files map[string]string,
 	card *types.ConformanceScorecard,
 	stageErrors *[]string,
 ) {
@@ -339,9 +407,10 @@ func runGraphAndArchitectureStage(
 	linkedSrc, linkedPkg, linkedFindings := graph.LinkSourceToPackageReachability(analyzedSrc, analyzedPkg, card.Findings)
 	card.Findings = graph.EnrichFindingsWithEPSS(ctx, linkedFindings, onlineEnrich)
 
-	openAPIDoc := loadOpenAPIDoc(ctx, targetDir, baseURL, m.OpenAPIURL)
 	if m.Architecture != nil || len(openAPIDoc) > 0 {
-		files := collectSourceFiles(targetDir, m.Language)
+		if files == nil {
+			files = collectSourceFiles(targetDir, m.Language)
+		}
 		archSrc, archFindings := graph.AnalyzeArchitectureAndRouteFlows(targetDir, files, linkedSrc, m.Architecture, openAPIDoc)
 		linkedSrc = archSrc
 		card.Findings = append(card.Findings, archFindings...)
@@ -432,7 +501,7 @@ func main() {
 	targetFlag := flag.String("target", "", "Path to target boilerplate source repository")
 	urlFlag := flag.String("url", cfg.BaseURL, "Running boilerplate Base URL")
 	manifestFlag := flag.String("manifest", "", "Path to boilerplate.manifest.json")
-	stagesFlag := flag.String("stages", "supplychain,sast,graph,dast,pentest,load", "Comma-separated stages to execute (supplychain,sast,leak-sast,graph,source-graph,dast,pentest,load,all)")
+	stagesFlag := flag.String("stages", "supplychain,sast,graph,dast,pentest,abuse,load", "Comma-separated stages to execute (supplychain,sast,leak-sast,graph,source-graph,dast,pentest,abuse,load,all)")
 	profileFlag := flag.String("profile", string(load.ProfileBaseline), "k6 load profile (baseline|stress|soak)")
 	outputFlag := flag.String("output", "reports", "Output directory for report bundle")
 	modeFlag := flag.String("mode", string(runner.ModeAuto), "Tool execution mode (auto|docker|local)")
@@ -582,49 +651,95 @@ func main() {
 		card.Findings = append(card.Findings, imgFindings...)
 	}
 
-	if targetDir != "" {
-		runGraphAndArchitectureStage(ctx, targetDir, m, *urlFlag, stages, execMode, *onlineEnrichFlag, &card, &stageErrors)
+	containerName := strings.TrimSpace(*containerFlag)
+	if containerName != "" && (hasStage("sast") || hasStage("pentest")) {
+		postureFindings, err := pentest.InspectContainerPosture(ctx, containerName, nil)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("Container posture inspection error: %v", err))
+		}
+		card.Findings = append(card.Findings, postureFindings...)
 	}
+
+	var sourceFiles map[string]string
+	if targetDir != "" {
+		sourceFiles = collectSourceFiles(targetDir, m.Language)
+	}
+	var openAPIDoc []byte
+	var openAPISource string
+	if targetDir != "" || *urlFlag != "" {
+		openAPIDoc, openAPISource, _, _ = inventory.LoadOpenAPISpec(ctx, inventory.LoadOpenAPIOptions{
+			TargetDir:        targetDir,
+			BaseURL:          *urlFlag,
+			ConfiguredURL:    m.OpenAPIURL,
+			AutoDiscoverHTTP: *urlFlag != "",
+		})
+	}
+
+	if targetDir != "" {
+		runGraphAndArchitectureStageWithInputs(ctx, targetDir, m, stages, execMode, *onlineEnrichFlag, openAPIDoc, sourceFiles, &card, &stageErrors)
+	}
+
+	inv := inventory.BuildInventory(m, openAPIDoc, openAPISource, sourceFiles)
 
 	var egressCancel context.CancelFunc
 	var egressCh <-chan []types.EgressViolation
-	if *urlFlag != "" && shouldMonitorEgress(stages, *pidFlag, *containerFlag) {
+	if *urlFlag != "" && shouldMonitorEgress(stages, *pidFlag, containerName) {
 		var egressCtx context.Context
 		egressCtx, egressCancel = context.WithCancel(ctx)
 		egressCh = pentest.MonitorRuntimeEgress(egressCtx, pentest.EgressMonitorOptions{
 			PID:           *pidFlag,
-			ContainerName: strings.TrimSpace(*containerFlag),
+			ContainerName: containerName,
 			AllowedHosts:  collectAllowedEgressHosts(*urlFlag, cfg),
 		})
 	}
 
+	var dastTestedOps []string
 	if *urlFlag != "" && hasStage("dast") {
-		var bearerToken string
-		if m.Capabilities.Auth != nil {
-			tok, tokErr := pentest.AcquireBearerToken(*urlFlag, m)
-			if tokErr != nil {
-				fmt.Fprintf(os.Stderr, "Warning: could not acquire DAST bearer token: %v\n", tokErr)
-			} else {
-				bearerToken = tok
-			}
+		bearerToken := acquireDASTBearerToken(*urlFlag, m, &stageErrors)
+		dastOpts := buildDASTOptions(*urlFlag, m, bearerToken, stages, execMode)
+		dastOpts.TargetDir = targetDir
+		dastOpts.OpenAPISpecBytes = openAPIDoc
+		if len(openAPIDoc) > 0 && openAPISource != "" {
+			dastOpts.OpenAPIURL = openAPISource
 		}
-		dFindings, err := dast.RunDASTSuiteWithOptions(ctx, buildDASTOptions(*urlFlag, m, bearerToken, stages, execMode), nil)
+		dOutcome, err := dast.RunDASTSuiteWithOutcome(ctx, dastOpts, nil)
 		if err != nil {
 			stageErrors = append(stageErrors, fmt.Sprintf("DAST stage execution error: %v", err))
 		}
-		card.Findings = append(card.Findings, dFindings...)
+		card.Findings = append(card.Findings, dOutcome.Findings...)
+		dastTestedOps = dOutcome.TestedOperationIDs
 	}
 
+	var ptOutcome pentest.PenTestSuiteOutcome
 	if *urlFlag != "" && hasStage("pentest") {
-		ptResults, err := pentest.RunAutomatedPenTestSuite(ctx, *urlFlag, m, cfg.MockUpstreamPort)
+		var err error
+		ptOutcome, err = pentest.RunAutomatedPenTestSuiteWithOptions(ctx, pentest.PenTestOptions{
+			BaseURL:       *urlFlag,
+			Manifest:      m,
+			CanaryPort:    cfg.MockUpstreamPort,
+			TargetDir:     targetDir,
+			ContainerName: containerName,
+			Inventory:     &inv,
+		})
 		if err != nil {
 			stageErrors = append(stageErrors, fmt.Sprintf("Pen-Test stage execution error: %v", err))
 		}
-		card.PenTestResults = ptResults
+		card.PenTestResults = ptOutcome.Results
+	}
+
+	if *urlFlag != "" && hasStage("abuse") {
+		abuseResults, err := abuse.RunAbuseSuite(ctx, abuse.AbuseOptions{
+			BaseURL:  *urlFlag,
+			Manifest: m,
+		})
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("Abuse stage execution error: %v", err))
+		}
+		card.AbuseResults = abuseResults
 	}
 
 	if *urlFlag != "" && hasStage("load") {
-		runLoadAndMemoryStage(ctx, m, *urlFlag, loadProfile, execMode, *pidFlag, strings.TrimSpace(*containerFlag), warmupDur, cooldownDur, pol, &card, &stageErrors)
+		runLoadAndMemoryStage(ctx, m, *urlFlag, loadProfile, execMode, *pidFlag, containerName, warmupDur, cooldownDur, pol, &card, &stageErrors)
 	}
 
 	if egressCancel != nil {
@@ -633,6 +748,9 @@ func main() {
 		card.EgressViolations = violations
 		card.Findings = append(card.Findings, pentest.EgressViolationsToFindings(violations)...)
 	}
+
+	dynamicStagesRun := *urlFlag != "" && (hasStage("dast") || hasStage("pentest"))
+	card.Coverage = buildCoverageSummary(inv, dastTestedOps, ptOutcome, dynamicStagesRun)
 
 	var waiverErrs []string
 	if hasWaivers {
