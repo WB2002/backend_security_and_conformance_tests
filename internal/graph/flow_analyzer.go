@@ -1,17 +1,15 @@
 package graph
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/inventory"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/types"
 )
 
@@ -205,187 +203,6 @@ func LinkSourceToPackageReachability(
 	return srcGraph, pkgGraph, outFindings
 }
 
-type discoveredRoute struct {
-	Method   string
-	Path     string
-	FilePath string
-	Line     int
-}
-
-var (
-	nestControllerRe = regexp.MustCompile(`@Controller\s*\(\s*['"]([^'"]*)['"]\s*\)`)
-	nestMethodRe     = regexp.MustCompile(`@(Get|Post|Put|Patch|Delete)\s*\(\s*(?:['"]([^'"]*)['"])?\s*\)`)
-	jsRouteRe        = regexp.MustCompile(`\b(?:app|router|fastify|server)\.(get|post|put|patch|delete)\s*\(\s*['"]([^'"]+)['"]`)
-	goHandleFuncRe   = regexp.MustCompile(`\.(?:HandleFunc|Handle)\s*\(\s*"([^"]+)"`)
-	goMethodRouteRe  = regexp.MustCompile(`\.(Get|Post|Put|Patch|Delete|GET|POST|PUT|PATCH|DELETE)\s*\(\s*"(/[^"]*)"`)
-	pyDecoratorRe    = regexp.MustCompile(`@(?:app|router|bp|blueprint)\.(get|post|put|patch|delete)\s*\(\s*['"]([^'"]+)['"]`)
-	pyDjangoPathRe   = regexp.MustCompile(`\bpath\s*\(\s*['"]([^'"]+)['"]`)
-	exScopeRe        = regexp.MustCompile(`^\s*scope\s+"([^"]+)"`)
-	exRouteRe        = regexp.MustCompile(`^\s*(get|post|put|patch|delete)\s+"([^"]+)"`)
-
-	pathParamBraceRe = regexp.MustCompile(`\{[^/}]+\}`)
-	pathParamColonRe = regexp.MustCompile(`:([A-Za-z0-9_]+)`)
-	pathParamAngleRe = regexp.MustCompile(`<[^/>]+>`)
-)
-
-func normalizeRoutePath(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return "/"
-	}
-	if !strings.HasPrefix(s, "/") {
-		s = "/" + s
-	}
-	for strings.Contains(s, "//") {
-		s = strings.ReplaceAll(s, "//", "/")
-	}
-	if len(s) > 1 {
-		s = strings.TrimRight(s, "/")
-	}
-	return s
-}
-
-func canonicalRouteTemplate(p string) string {
-	s := normalizeRoutePath(p)
-	s = pathParamBraceRe.ReplaceAllString(s, "{}")
-	s = pathParamColonRe.ReplaceAllString(s, "{}")
-	s = pathParamAngleRe.ReplaceAllString(s, "{}")
-	return s
-}
-
-func extractRoutesFromFile(filePath, content string) []discoveredRoute {
-	ext := strings.ToLower(path.Ext(filePath))
-	lines := strings.Split(content, "\n")
-	var routes []discoveredRoute
-
-	switch ext {
-	case ".ts", ".tsx", ".js", ".mjs", ".cjs":
-		controllerPrefix := ""
-		if m := nestControllerRe.FindStringSubmatch(content); len(m) > 1 {
-			controllerPrefix = m[1]
-		}
-		for idx, line := range lines {
-			lineNo := idx + 1
-			if m := nestMethodRe.FindStringSubmatch(line); len(m) > 1 {
-				method := strings.ToUpper(m[1])
-				sub := ""
-				if len(m) > 2 {
-					sub = m[2]
-				}
-				fullPath := normalizeRoutePath(path.Join("/", controllerPrefix, sub))
-				routes = append(routes, discoveredRoute{Method: method, Path: fullPath, FilePath: filePath, Line: lineNo})
-			}
-			for _, m := range jsRouteRe.FindAllStringSubmatch(line, -1) {
-				routes = append(routes, discoveredRoute{
-					Method:   strings.ToUpper(m[1]),
-					Path:     normalizeRoutePath(m[2]),
-					FilePath: filePath,
-					Line:     lineNo,
-				})
-			}
-		}
-	case ".go":
-		for idx, line := range lines {
-			lineNo := idx + 1
-			for _, m := range goHandleFuncRe.FindAllStringSubmatch(line, -1) {
-				spec := strings.TrimSpace(m[1])
-				method := "ANY"
-				routePath := spec
-				if parts := strings.Fields(spec); len(parts) == 2 {
-					method = strings.ToUpper(parts[0])
-					routePath = parts[1]
-				}
-				routes = append(routes, discoveredRoute{
-					Method:   method,
-					Path:     normalizeRoutePath(routePath),
-					FilePath: filePath,
-					Line:     lineNo,
-				})
-			}
-			for _, m := range goMethodRouteRe.FindAllStringSubmatch(line, -1) {
-				routes = append(routes, discoveredRoute{
-					Method:   strings.ToUpper(m[1]),
-					Path:     normalizeRoutePath(m[2]),
-					FilePath: filePath,
-					Line:     lineNo,
-				})
-			}
-		}
-	case ".py":
-		for idx, line := range lines {
-			lineNo := idx + 1
-			for _, m := range pyDecoratorRe.FindAllStringSubmatch(line, -1) {
-				routes = append(routes, discoveredRoute{
-					Method:   strings.ToUpper(m[1]),
-					Path:     normalizeRoutePath(m[2]),
-					FilePath: filePath,
-					Line:     lineNo,
-				})
-			}
-			for _, m := range pyDjangoPathRe.FindAllStringSubmatch(line, -1) {
-				routes = append(routes, discoveredRoute{
-					Method:   "ANY",
-					Path:     normalizeRoutePath(m[1]),
-					FilePath: filePath,
-					Line:     lineNo,
-				})
-			}
-		}
-	case ".ex":
-		if strings.HasSuffix(strings.ToLower(filePath), "router.ex") || strings.Contains(content, "Phoenix.Router") {
-			scopePrefix := ""
-			for idx, line := range lines {
-				lineNo := idx + 1
-				if m := exScopeRe.FindStringSubmatch(line); len(m) > 1 {
-					scopePrefix = m[1]
-				}
-				if m := exRouteRe.FindStringSubmatch(line); len(m) > 2 {
-					fullPath := normalizeRoutePath(path.Join("/", scopePrefix, m[2]))
-					routes = append(routes, discoveredRoute{
-						Method:   strings.ToUpper(m[1]),
-						Path:     fullPath,
-						FilePath: filePath,
-						Line:     lineNo,
-					})
-				}
-			}
-		}
-	}
-	return routes
-}
-
-func isPublicRoute(routePath string, arch *types.ArchitectureRules) bool {
-	norm := normalizeRoutePath(routePath)
-	if arch != nil && len(arch.PublicRoutes) > 0 {
-		for _, pub := range arch.PublicRoutes {
-			p := normalizeRoutePath(strings.TrimSuffix(pub, "*"))
-			if strings.HasSuffix(pub, "*") {
-				if strings.HasPrefix(norm, p) {
-					return true
-				}
-			} else if norm == p {
-				return true
-			}
-		}
-		return false
-	}
-	switch norm {
-	case "/health", "/healthz", "/ready", "/metrics", "/login", "/register", "/auth/login", "/auth/register":
-		return true
-	}
-	return false
-}
-
-func hasGuardMarker(content string, markers []string) bool {
-	lower := strings.ToLower(content)
-	for _, m := range markers {
-		if strings.Contains(lower, m) {
-			return true
-		}
-	}
-	return false
-}
-
 var (
 	authGuardMarkers = []string{
 		"useguards", "authguard", "jwtauthguard", "requireauth", "authenticate",
@@ -401,43 +218,14 @@ var (
 	}
 )
 
-func parseOpenAPIPaths(doc []byte) map[string]bool {
-	trimmed := bytes.TrimSpace(doc)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	var parsed struct {
-		Paths map[string]any `json:"paths"`
-	}
-	if err := json.Unmarshal(trimmed, &parsed); err == nil && len(parsed.Paths) > 0 {
-		out := make(map[string]bool, len(parsed.Paths))
-		for p := range parsed.Paths {
-			out[canonicalRouteTemplate(p)] = true
-		}
-		return out
-	}
-	// Minimal YAML fallback for `paths:` keys starting with `/`
-	out := make(map[string]bool)
-	inPaths := false
-	for _, line := range strings.Split(string(trimmed), "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		if indent == 0 {
-			inPaths = strings.HasPrefix(t, "paths:")
-			continue
-		}
-		if inPaths && indent == 2 && strings.HasPrefix(t, "/") && strings.HasSuffix(t, ":") {
-			p := strings.TrimSuffix(t, ":")
-			out[canonicalRouteTemplate(p)] = true
+func hasGuardMarker(content string, markers []string) bool {
+	lower := strings.ToLower(content)
+	for _, m := range markers {
+		if strings.Contains(lower, m) {
+			return true
 		}
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return false
 }
 
 func isValidatorOrSanitizerNode(filePath, content string) bool {
@@ -494,7 +282,7 @@ func findUnvalidatedRouteToSinkPath(
 	return nil, nil
 }
 
-func buildRouteSinkSteps(r discoveredRoute, flowPath []string, sinks []string) []types.CodeFlowStep {
+func buildRouteSinkSteps(r inventory.SourceRoute, flowPath []string, sinks []string) []types.CodeFlowStep {
 	steps := make([]types.CodeFlowStep, 0, len(flowPath))
 	for idx, mod := range flowPath {
 		step := types.CodeFlowStep{FilePath: mod, Line: 1}
@@ -598,8 +386,18 @@ func AnalyzeArchitectureAndRouteFlows(
 		}
 	}
 
-	// 2. Extract routes and evaluate guards, shadow routes, and Route -> Sink CodeFlows
-	openAPIPaths := parseOpenAPIPaths(openAPIDoc)
+	// 2. Extract routes and evaluate guards, method-aware shadow/ghost routes, and Route -> Sink CodeFlows
+	openAPIOps, parseErr := inventory.ParseOpenAPIOperations(openAPIDoc, types.BoilerplateManifest{})
+	if parseErr != nil {
+		openAPIOps = nil
+	}
+	openAPIOpKeys := make(map[string]bool, len(openAPIOps))
+	openAPIPathHasOps := make(map[string]bool, len(openAPIOps))
+	for _, op := range openAPIOps {
+		openAPIOpKeys[inventory.OperationKey(op.Method, op.PathTemplate)] = true
+		openAPIPathHasOps[op.PathTemplate] = true
+	}
+
 	nodeByID := make(map[string]types.GraphNode, len(srcGraph.Nodes))
 	for _, n := range srcGraph.Nodes {
 		nodeByID[n.ID] = n
@@ -614,23 +412,37 @@ func AnalyzeArchitectureAndRouteFlows(
 	requireAuth := arch == nil || arch.RequireAuthOnNonPublic
 	requireRateLimit := arch != nil && arch.RequireRateLimitOnNonPublic
 	requireValidation := arch != nil && arch.RequireValidationOnMutating
+	archManifest := types.BoilerplateManifest{Architecture: arch}
 
 	routeFindingIdx := 0
 	flowFindingIdx := 0
+	totalExtractedSourceRoutes := 0
+	sourceOpKeys := make(map[string]bool)
+	sourceAnyPaths := make(map[string]bool)
+
 	for _, filePath := range sortedPaths {
 		content := normFiles[filePath]
-		routes := extractRoutesFromFile(filePath, content)
+		routes := inventory.ExtractRoutesFromFile(filePath, content)
 		if len(routes) == 0 {
 			continue
 		}
+		totalExtractedSourceRoutes += len(routes)
 
 		hasAuth := hasGuardMarker(content, authGuardMarkers)
 		hasRateLimit := hasGuardMarker(content, rateLimitMarkers)
 		hasValidation := hasGuardMarker(content, validationMarkers)
 
 		for _, r := range routes {
+			canonPath := inventory.CanonicalPathTemplate(r.Path)
+			opKey := inventory.OperationKey(r.Method, canonPath)
+			if r.Method == "ANY" {
+				sourceAnyPaths[canonPath] = true
+			} else {
+				sourceOpKeys[opKey] = true
+			}
+
 			// Unprotected route check
-			if !isPublicRoute(r.Path, arch) {
+			if !inventory.IsPublicOperation(r.Method, r.Path, archManifest) {
 				var missing []string
 				if requireAuth && !hasAuth {
 					missing = append(missing, "auth")
@@ -669,30 +481,36 @@ func AnalyzeArchitectureAndRouteFlows(
 				}
 			}
 
-			// Shadow route check
-			if len(openAPIPaths) > 0 && !openAPIPaths[canonicalRouteTemplate(r.Path)] {
-				routeFindingIdx++
-				id := fmt.Sprintf("route-shadow-%d", routeFindingIdx)
-				srcGraph.RouteFindings = append(srcGraph.RouteFindings, types.RouteGuardFinding{
-					ID:       id,
-					Method:   r.Method,
-					Path:     r.Path,
-					FilePath: r.FilePath,
-					Line:     r.Line,
-					Kind:     "shadow-route",
-					Severity: types.SeverityMedium,
-				})
-				findings = append(findings, types.SecurityFinding{
-					ID:          id,
-					Category:    types.CategoryArchitecture,
-					Tool:        "route-flow-analyzer",
-					Severity:    types.SeverityMedium,
-					Title:       fmt.Sprintf("Shadow route %s %s absent from OpenAPI spec", r.Method, r.Path),
-					Description: fmt.Sprintf("Route %s %s declared in %s is not documented in OpenAPI paths", r.Method, r.Path, r.FilePath),
-					FilePath:    r.FilePath,
-					Line:        r.Line,
-					Endpoint:    r.Method + " " + r.Path,
-				})
+			// Method-aware shadow route check
+			if len(openAPIOps) > 0 {
+				documented := openAPIOpKeys[opKey]
+				if r.Method == "ANY" {
+					documented = openAPIPathHasOps[canonPath]
+				}
+				if !documented {
+					routeFindingIdx++
+					id := fmt.Sprintf("route-shadow-%d", routeFindingIdx)
+					srcGraph.RouteFindings = append(srcGraph.RouteFindings, types.RouteGuardFinding{
+						ID:       id,
+						Method:   r.Method,
+						Path:     r.Path,
+						FilePath: r.FilePath,
+						Line:     r.Line,
+						Kind:     "shadow-route",
+						Severity: types.SeverityMedium,
+					})
+					findings = append(findings, types.SecurityFinding{
+						ID:          id,
+						Category:    types.CategoryArchitecture,
+						Tool:        "route-flow-analyzer",
+						Severity:    types.SeverityMedium,
+						Title:       fmt.Sprintf("Shadow route %s %s absent from OpenAPI spec", r.Method, r.Path),
+						Description: fmt.Sprintf("Route %s %s declared in %s is not documented in OpenAPI operations", r.Method, r.Path, r.FilePath),
+						FilePath:    r.FilePath,
+						Line:        r.Line,
+						Endpoint:    r.Method + " " + r.Path,
+					})
+				}
 			}
 
 			// Route -> Service -> Sink CodeFlow check
@@ -715,6 +533,35 @@ func AnalyzeArchitectureAndRouteFlows(
 					})
 				}
 			}
+		}
+	}
+
+	// Ghost route check: OpenAPI operations missing from statically extracted source routes
+	// Suppressed when 0 source routes were extracted (e.g., macro/dynamic routers).
+	if len(openAPIOps) > 0 && totalExtractedSourceRoutes > 0 {
+		for _, op := range openAPIOps {
+			opKey := inventory.OperationKey(op.Method, op.PathTemplate)
+			if sourceOpKeys[opKey] || sourceAnyPaths[op.PathTemplate] {
+				continue
+			}
+			routeFindingIdx++
+			id := fmt.Sprintf("route-ghost-%d", routeFindingIdx)
+			srcGraph.RouteFindings = append(srcGraph.RouteFindings, types.RouteGuardFinding{
+				ID:       id,
+				Method:   op.Method,
+				Path:     op.PathTemplate,
+				Kind:     "ghost-route",
+				Severity: types.SeverityMedium,
+			})
+			findings = append(findings, types.SecurityFinding{
+				ID:          id,
+				Category:    types.CategoryArchitecture,
+				Tool:        "route-flow-analyzer",
+				Severity:    types.SeverityMedium,
+				Title:       fmt.Sprintf("Ghost route %s %s documented in OpenAPI but absent from source code", op.Method, op.PathTemplate),
+				Description: fmt.Sprintf("OpenAPI operation %s %s has no matching route handler in source files", op.Method, op.PathTemplate),
+				Endpoint:    op.Method + " " + op.PathTemplate,
+			})
 		}
 	}
 
