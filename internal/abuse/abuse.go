@@ -473,6 +473,8 @@ func dialTargetConn(ctx context.Context, parsed *url.URL, timeout time.Duration)
 
 	dialer := &net.Dialer{Timeout: timeout}
 	if strings.EqualFold(parsed.Scheme, "https") {
+		dctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		tlsDialer := &tls.Dialer{
 			NetDialer: dialer,
 			Config: &tls.Config{
@@ -480,7 +482,7 @@ func dialTargetConn(ctx context.Context, parsed *url.URL, timeout time.Duration)
 				MinVersion: tls.VersionTLS12,
 			},
 		}
-		return tlsDialer.DialContext(ctx, "tcp", host)
+		return tlsDialer.DialContext(dctx, "tcp", host)
 	}
 	return dialer.DialContext(ctx, "tcp", host)
 }
@@ -664,6 +666,16 @@ func runAccountLockoutThrottlingCheck(ctx context.Context, opts AbuseOptions) ty
 	loginMethod := defaultStr(auth.Login.Method, http.MethodPost)
 	loginEmailField := defaultStr(auth.Login.EmailField, "email")
 	loginPasswordField := defaultStr(auth.Login.PasswordField, "password")
+	buildLoginPayload := func(password string) map[string]any {
+		body := map[string]any{
+			loginEmailField:    email,
+			loginPasswordField: password,
+		}
+		for k, v := range auth.Login.ExtraFields {
+			body[k] = v
+		}
+		return body
+	}
 
 	for i := 1; i <= opts.AccountBurstCount; i++ {
 		if ctx.Err() != nil {
@@ -672,10 +684,7 @@ func runAccountLockoutThrottlingCheck(ctx context.Context, opts AbuseOptions) ty
 		client.Jar.Clear()
 		ip := fmt.Sprintf("198.51.100.%d", ((i-1)%250)+1)
 		resp, err := client.Request(loginMethod, loginPath, httpclient.RequestOptions{
-			JSONBody: map[string]any{
-				loginEmailField:    email,
-				loginPasswordField: "WrongPassword!999",
-			},
+			JSONBody: buildLoginPayload("WrongPassword!999"),
 			ClientIP: ip,
 		})
 		if err != nil {
@@ -699,10 +708,7 @@ func runAccountLockoutThrottlingCheck(ctx context.Context, opts AbuseOptions) ty
 	client.Jar.Clear()
 	followUpIP := fmt.Sprintf("198.51.100.%d", (opts.AccountBurstCount%250)+1)
 	followResp, followErr := client.Request(loginMethod, loginPath, httpclient.RequestOptions{
-		JSONBody: map[string]any{
-			loginEmailField:    email,
-			loginPasswordField: validPassword,
-		},
+		JSONBody: buildLoginPayload(validPassword),
 		ClientIP: followUpIP,
 	})
 	if followErr != nil {

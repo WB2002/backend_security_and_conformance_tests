@@ -191,6 +191,7 @@ type junitTestCase struct {
 	Classname string         `xml:"classname,attr"`
 	Failures  []junitFailure `xml:"failure"`
 	Errors    []junitFailure `xml:"error"`
+	Skipped   []struct{}     `xml:"skipped"`
 }
 
 type junitTestSuite struct {
@@ -283,7 +284,7 @@ func ParseSchemathesisJUnitXML(rawXML []byte) ([]types.SecurityFinding, []string
 	opSet := make(map[string]struct{})
 	for _, tc := range collectJUnitTestCases(doc) {
 		opKey := extractJUnitOperationKey(tc.Name)
-		if opKey != "" {
+		if opKey != "" && len(tc.Skipped) == 0 {
 			opSet[opKey] = struct{}{}
 		}
 		if len(tc.Failures) == 0 && len(tc.Errors) == 0 {
@@ -589,6 +590,9 @@ func RunDASTSuiteWithOutcome(ctx context.Context, opts DASTOptions, execFn runne
 			}
 			all = append(all, junitFindings...)
 			outcome.TestedOperationIDs = testedOps
+			if len(junitFindings) == 0 && schemaRes.ExitCode != 0 {
+				all = append(all, ParseSchemathesisOutput(schemaRes.Stdout, schemaRes.ExitCode)...)
+			}
 		} else {
 			all = append(all, ParseSchemathesisOutput(schemaRes.Stdout, schemaRes.ExitCode)...)
 		}

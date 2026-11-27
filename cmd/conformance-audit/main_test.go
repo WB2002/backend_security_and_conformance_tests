@@ -376,3 +376,62 @@ func TestAcquireDASTBearerToken_FailsClosedWhenAuthConfigured(t *testing.T) {
 		t.Fatalf("expected dast-jwt-ok and 0 stage errors, got tok=%q errs=%v", tok, stageErrors)
 	}
 }
+
+func TestLoadAndValidateOpenAPISpec_ConfiguredMissingDASTVsStatic(t *testing.T) {
+	targetDir := t.TempDir()
+
+	// 1. DAST-enabled run with configured missing OpenAPI records a stageError and clears dastOpts.OpenAPIURL.
+	srv404 := httptest.NewServer(http.NotFoundHandler())
+	defer srv404.Close()
+
+	mHTTP := types.BoilerplateManifest{
+		Name:       "dast-missing-openapi",
+		Language:   types.LangGo,
+		OpenAPIURL: "/missing-openapi.json",
+	}
+	var dastStageErrs []string
+	doc, src, cfgMissing, err := loadAndValidateOpenAPISpec(context.Background(), targetDir, srv404.URL, mHTTP, parseStages("dast"), &dastStageErrs)
+	if len(doc) != 0 || !cfgMissing || err == nil {
+		t.Fatalf("expected missing configured OpenAPI on 404 server, got len=%d src=%q cfgMissing=%v err=%v", len(doc), src, cfgMissing, err)
+	}
+	if len(dastStageErrs) != 1 || !strings.Contains(dastStageErrs[0], "/missing-openapi.json") {
+		t.Fatalf("expected stageErrors entry for configured missing OpenAPI on dast run, got %v", dastStageErrs)
+	}
+	dastOpts := configureDASTOptions(srv404.URL, mHTTP, "", parseStages("dast"), runner.ModeLocal, targetDir, doc, src, cfgMissing)
+	if dastOpts.OpenAPIURL != "" {
+		t.Fatalf("expected dastOpts.OpenAPIURL cleared when doc==nil && configuredMissing, got %q", dastOpts.OpenAPIURL)
+	}
+
+	// 2. Static-only run with HTTP-only m.OpenAPIURL and no server running does NOT false-error.
+	for _, httpRoute := range []string{"/openapi.json", "http://127.0.0.1:1/openapi.json"} {
+		mStatic := types.BoilerplateManifest{
+			Name:       "static-http-route",
+			Language:   types.LangGo,
+			OpenAPIURL: httpRoute,
+		}
+		var staticStageErrs []string
+		_, _, _, _ = loadAndValidateOpenAPISpec(context.Background(), targetDir, "", mStatic, parseStages("supplychain,source-graph,leak-sast"), &staticStageErrs)
+		if len(staticStageErrs) != 0 {
+			t.Fatalf("expected no false stageErrors on static-only run with OpenAPIURL=%q, got %v", httpRoute, staticStageErrs)
+		}
+	}
+
+	// 3. Containment/traversal rejection records stageErrors even on static-only runs and clears dastOpts.OpenAPIURL.
+	mEscape := types.BoilerplateManifest{
+		Name:       "traversal-openapi",
+		Language:   types.LangGo,
+		OpenAPIURL: "../outside.json",
+	}
+	var escapeErrs []string
+	escDoc, escSrc, escMissing, escErr := loadAndValidateOpenAPISpec(context.Background(), targetDir, "", mEscape, parseStages("source-graph"), &escapeErrs)
+	if len(escDoc) != 0 || !escMissing || escErr == nil {
+		t.Fatalf("expected traversal rejection, got len=%d missing=%v err=%v", len(escDoc), escMissing, escErr)
+	}
+	if len(escapeErrs) != 1 {
+		t.Fatalf("expected 1 stageError for containment rejection on static run, got %v", escapeErrs)
+	}
+	escDASTOpts := configureDASTOptions(srv404.URL, mEscape, "", parseStages("dast"), runner.ModeLocal, targetDir, escDoc, escSrc, escMissing)
+	if escDASTOpts.OpenAPIURL != "" {
+		t.Fatalf("expected dastOpts.OpenAPIURL cleared on containment rejection, got %q", escDASTOpts.OpenAPIURL)
+	}
+}

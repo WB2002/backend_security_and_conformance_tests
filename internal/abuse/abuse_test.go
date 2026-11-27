@@ -512,3 +512,110 @@ func TestRunAbuseSuite_HardenedServerPassesIncludingEarlySocketClose413(t *testi
 		}
 	})
 }
+
+func TestRunAccountLockout_SendsLoginExtraFields(t *testing.T) {
+	var mu sync.Mutex
+	users := make(map[string]string)
+	failedAttempts := make(map[string]int)
+	wrongBurstWithExtras := 0
+	validFollowUpWithExtras := 0
+	missingExtraFieldSeen := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/auth/register":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			email, _ := body["email"].(string)
+			pass, _ := body["password"].(string)
+			mu.Lock()
+			users[email] = pass
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case "/auth/login":
+			raw, _ := io.ReadAll(r.Body)
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 && trimmed[0] == '[' {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var body map[string]any
+			if err := json.Unmarshal(trimmed, &body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if _, hasPadding := body["padding"]; hasPadding || len(body) > 50 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			if _, hasKeyBomb := body["k0"]; hasKeyBomb {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			tenant, _ := body["tenantId"].(string)
+			device, _ := body["deviceType"].(string)
+			if tenant != "acme-42" || device != "cli" {
+				mu.Lock()
+				missingExtraFieldSeen = true
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+
+			email, _ := body["email"].(string)
+			password, _ := body["password"].(string)
+			mu.Lock()
+			defer mu.Unlock()
+			stored, exists := users[email]
+			if exists && stored == password {
+				validFollowUpWithExtras++
+				if failedAttempts[email] >= 5 {
+					w.WriteHeader(http.StatusLocked)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"accessToken":"ok"}`))
+				return
+			}
+			wrongBurstWithExtras++
+			failedAttempts[email]++
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	m := testManifest(false, true)
+	m.Capabilities.Auth.Register.ExtraFields = map[string]any{"name": "Lockout Probe"}
+	m.Capabilities.Auth.Login.ExtraFields = map[string]any{
+		"tenantId":   "acme-42",
+		"deviceType": "cli",
+	}
+
+	results, err := abuse.RunAbuseSuite(context.Background(), abuse.AbuseOptions{
+		BaseURL:               srv.URL,
+		Manifest:              m,
+		OversizedBodyBytes:    64 << 10,
+		ArrayBombElements:     200,
+		SlowlorisConnections:  2,
+		SlowlorisHoldDuration: 50 * time.Millisecond,
+		AccountBurstCount:     6,
+	})
+	if err != nil {
+		t.Fatalf("RunAbuseSuite error: %v", err)
+	}
+	byID := indexResultsByID(t, results)
+	res := byID["abuse-account-lockout-throttling"]
+	if res.Status != "passed" {
+		t.Fatalf("expected abuse-account-lockout-throttling passed, got %+v", res)
+	}
+	if missingExtraFieldSeen {
+		t.Fatalf("expected all login probes to include auth.Login.ExtraFields")
+	}
+	if wrongBurstWithExtras != 6 || validFollowUpWithExtras != 1 {
+		t.Fatalf("expected 6 wrong-password burst and 1 valid follow-up login with ExtraFields, got wrong=%d valid=%d", wrongBurstWithExtras, validFollowUpWithExtras)
+	}
+}

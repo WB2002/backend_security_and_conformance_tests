@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,15 @@ import (
 )
 
 const maxOpenAPIDocBytes = 2 * 1024 * 1024
+
+var (
+	// ErrOpenAPIContainment indicates a configured OpenAPI path escaped target containment or is not a regular file.
+	ErrOpenAPIContainment = errors.New("openapi path escapes containment")
+	// ErrOpenAPILocalRead indicates an existing contained local OpenAPI file is empty or unreadable.
+	ErrOpenAPILocalRead = errors.New("openapi local file unreadable or empty")
+	// ErrOpenAPINotFound indicates a configured OpenAPI spec could not be located.
+	ErrOpenAPINotFound = errors.New("configured openapi spec not found")
+)
 
 // LoadOpenAPIOptions configures how LoadOpenAPISpec discovers and loads an OpenAPI/Swagger specification.
 type LoadOpenAPIOptions struct {
@@ -39,7 +49,7 @@ type SourceRoute struct {
 
 var (
 	pathParamBraceRe = regexp.MustCompile(`\{([^/}]*)\}`)
-	pathParamColonRe = regexp.MustCompile(`:([A-Za-z0-9_]+)`)
+	pathParamColonRe = regexp.MustCompile(`^:([A-Za-z0-9_]+)`)
 	pathParamAngleRe = regexp.MustCompile(`<([^/>]+)>`)
 
 	nestControllerRe = regexp.MustCompile(`@Controller\s*\(\s*(?:\{\s*[^}]*\bpath\s*:\s*)?['"]([^'"]*)['"]\s*[^)]*\)`)
@@ -109,7 +119,13 @@ func normalizeRoutePath(raw string) string {
 func CanonicalPathTemplate(rawPath string) string {
 	s := normalizeRoutePath(rawPath)
 	s = pathParamBraceRe.ReplaceAllString(s, "{}")
-	s = pathParamColonRe.ReplaceAllString(s, "{}")
+	segs := strings.Split(s, "/")
+	for i, seg := range segs {
+		if strings.HasPrefix(seg, ":") {
+			segs[i] = pathParamColonRe.ReplaceAllString(seg, "{}")
+		}
+	}
+	s = strings.Join(segs, "/")
 	s = pathParamAngleRe.ReplaceAllString(s, "{}")
 	return s
 }
@@ -155,10 +171,16 @@ func MaterializeConcretePath(rawPath string, paramTypes map[string]string) strin
 		}
 		return concreteValue(strings.TrimSpace(name), "")
 	})
-	s = pathParamColonRe.ReplaceAllStringFunc(s, func(match string) string {
-		name := strings.TrimPrefix(match, ":")
-		return concreteValue(name, "")
-	})
+	segs := strings.Split(s, "/")
+	for i, seg := range segs {
+		if strings.HasPrefix(seg, ":") {
+			segs[i] = pathParamColonRe.ReplaceAllStringFunc(seg, func(match string) string {
+				name := strings.TrimPrefix(match, ":")
+				return concreteValue(name, "")
+			})
+		}
+	}
+	s = strings.Join(segs, "/")
 	s = pathParamAngleRe.ReplaceAllStringFunc(s, func(match string) string {
 		inner := strings.TrimSuffix(strings.TrimPrefix(match, "<"), ">")
 		name := inner
@@ -293,23 +315,23 @@ func readContainedRegularFile(targetDir, relPath string, maxBytes int64) (data [
 
 	cleanedRel := strings.TrimLeft(strings.TrimSpace(relPath), "/\\")
 	if cleanedRel == "" || hasTraversalSegment(cleanedRel) {
-		return nil, "", false, false, fmt.Errorf("path %q escapes target directory", relPath)
+		return nil, "", false, false, fmt.Errorf("%w: path %q escapes target directory", ErrOpenAPIContainment, relPath)
 	}
 	absCand, err := filepath.Abs(filepath.Join(resolvedTarget, filepath.FromSlash(cleanedRel)))
 	if err != nil || !isSubpath(resolvedTarget, absCand) {
-		return nil, "", false, false, fmt.Errorf("path %q escapes target directory", relPath)
+		return nil, "", false, false, fmt.Errorf("%w: path %q escapes target directory", ErrOpenAPIContainment, relPath)
 	}
 
 	if _, lErr := os.Lstat(absCand); lErr != nil {
 		if os.IsNotExist(lErr) {
 			return nil, "", true, true, lErr
 		}
-		return nil, "", false, false, lErr
+		return nil, "", false, false, fmt.Errorf("%w: %v", ErrOpenAPILocalRead, lErr)
 	}
 
 	resolvedCand, err := filepath.EvalSymlinks(absCand)
 	if err != nil || !isSubpath(resolvedTarget, resolvedCand) {
-		return nil, "", false, false, fmt.Errorf("path %q resolves outside target directory", relPath)
+		return nil, "", false, false, fmt.Errorf("%w: path %q resolves outside target directory", ErrOpenAPIContainment, relPath)
 	}
 
 	info, err := os.Stat(resolvedCand)
@@ -317,24 +339,24 @@ func readContainedRegularFile(targetDir, relPath string, maxBytes int64) (data [
 		if os.IsNotExist(err) {
 			return nil, "", true, true, err
 		}
-		return nil, "", false, false, err
+		return nil, "", false, false, fmt.Errorf("%w: %v", ErrOpenAPILocalRead, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, "", false, false, fmt.Errorf("path %q is not a regular file", relPath)
+		return nil, "", false, false, fmt.Errorf("%w: path %q is not a regular file", ErrOpenAPIContainment, relPath)
 	}
 
 	f, err := os.Open(resolvedCand)
 	if err != nil {
-		return nil, "", true, false, err
+		return nil, "", true, false, fmt.Errorf("%w: %v", ErrOpenAPILocalRead, err)
 	}
 	defer f.Close()
 
 	data, err = io.ReadAll(io.LimitReader(f, maxBytes))
 	if err != nil {
-		return nil, "", true, false, err
+		return nil, "", true, false, fmt.Errorf("%w: %v", ErrOpenAPILocalRead, err)
 	}
 	if len(data) == 0 {
-		return nil, "", true, true, fmt.Errorf("empty OpenAPI spec file %q", relPath)
+		return nil, "", true, false, fmt.Errorf("%w: empty OpenAPI spec file %q", ErrOpenAPILocalRead, relPath)
 	}
 	relOut, relErr := filepath.Rel(resolvedTarget, resolvedCand)
 	if relErr != nil {
@@ -404,7 +426,7 @@ func LoadOpenAPISpec(ctx context.Context, opts LoadOpenAPIOptions) (doc []byte, 
 		}
 
 		if hasTraversalSegment(trimmedCfg) {
-			return nil, "", true, fmt.Errorf("configured OpenAPI path %q escapes containment", trimmedCfg)
+			return nil, "", true, fmt.Errorf("%w: configured OpenAPI path %q escapes containment", ErrOpenAPIContainment, trimmedCfg)
 		}
 
 		if trimmedTarget != "" {
@@ -428,7 +450,7 @@ func LoadOpenAPISpec(ctx context.Context, opts LoadOpenAPIOptions) (doc []byte, 
 			return fetchConfiguredOpenAPI(ctx, trimmedBase+p, trimmedCfg)
 		}
 
-		return nil, "", true, fmt.Errorf("configured OpenAPI spec %q not found", trimmedCfg)
+		return nil, "", true, fmt.Errorf("%w: %q", ErrOpenAPINotFound, trimmedCfg)
 	}
 
 	if trimmedTarget != "" {
@@ -572,6 +594,35 @@ func unquoteYAMLKey(raw string) string {
 	return s
 }
 
+func splitYAMLKeyValue(cleanLine string) (key, val string, ok bool) {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(cleanLine); i++ {
+		ch := cleanLine[i]
+		if ch == '\\' && inDouble && i+1 < len(cleanLine) {
+			i++
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if ch == ':' && !inSingle && !inDouble {
+			if i == len(cleanLine)-1 || cleanLine[i+1] == ' ' || cleanLine[i+1] == '\t' {
+				if i == 0 {
+					return "", "", false
+				}
+				return unquoteYAMLKey(cleanLine[:i]), strings.TrimSpace(cleanLine[i+1:]), true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // ParseOpenAPIOperations extracts API operations from JSON or YAML OpenAPI 3.x / Swagger 2.0 specs.
 func ParseOpenAPIOperations(doc []byte, m types.BoilerplateManifest) ([]types.APIOperation, error) {
 	trimmed := bytes.TrimSpace(doc)
@@ -639,6 +690,7 @@ func parseOpenAPIYAML(trimmed []byte, m types.BoilerplateManifest) []types.APIOp
 		activeParam string
 		inParams    bool
 		paramsInd   int
+		childIndent int
 	}
 
 	var ops []types.APIOperation
@@ -720,12 +772,10 @@ func parseOpenAPIYAML(trimmed []byte, m types.BoilerplateManifest) []types.APIOp
 			continue
 		}
 
-		colonIdx := strings.IndexByte(cleanLine, ':')
-		if colonIdx <= 0 {
+		key, val, ok := splitYAMLKeyValue(cleanLine)
+		if !ok {
 			continue
 		}
-		key := unquoteYAMLKey(cleanLine[:colonIdx])
-		val := strings.TrimSpace(cleanLine[colonIdx+1:])
 
 		if pathIndent == -1 && strings.HasPrefix(key, "/") {
 			pathIndent = indent
@@ -747,7 +797,8 @@ func parseOpenAPIYAML(trimmed []byte, m types.BoilerplateManifest) []types.APIOp
 		if methodIndent == -1 {
 			methodIndent = indent
 		}
-		if indent == methodIndent {
+		isPathParamItemAtMethodIndent := inPathParameters && indent == pathParamsIndent && strings.HasPrefix(cleanLine, "- ")
+		if indent == methodIndent && !isPathParamItemAtMethodIndent {
 			inPathParameters = false
 			pathParamsIndent = -1
 			activePathParam = ""
@@ -759,42 +810,46 @@ func parseOpenAPIYAML(trimmed []byte, m types.BoilerplateManifest) []types.APIOp
 			}
 			if method, ok := isSupportedOpenAPIMethod(strings.ToLower(key)); ok {
 				pendingOps = append(pendingOps, yamlOpRecord{
-					method:  method,
-					rawPath: currentPath,
+					method:      method,
+					rawPath:     currentPath,
+					childIndent: -1,
 				})
 				currentOpIdx = len(pendingOps) - 1
 			}
 			continue
 		}
 
-		if indent <= methodIndent {
+		if indent <= methodIndent && !isPathParamItemAtMethodIndent {
 			continue
 		}
 		if currentOpIdx >= 0 {
 			opRec := &pendingOps[currentOpIdx]
-			if opRec.inParams && indent <= opRec.paramsInd {
+			if opRec.childIndent == -1 && !strings.HasPrefix(cleanLine, "- ") {
+				opRec.childIndent = indent
+			}
+			if opRec.inParams && (indent < opRec.paramsInd || (indent == opRec.paramsInd && !strings.HasPrefix(cleanLine, "- "))) {
 				opRec.inParams = false
 				opRec.activeParam = ""
 			}
-			if key == "parameters" && indent == methodIndent+2 {
+			if key == "parameters" && indent == opRec.childIndent {
 				opRec.inParams = true
 				opRec.paramsInd = indent
 				opRec.activeParam = ""
 				continue
 			}
 		}
-		if inPathParameters && indent <= pathParamsIndent {
+		if inPathParameters && (indent < pathParamsIndent || (indent == pathParamsIndent && !strings.HasPrefix(cleanLine, "- "))) {
 			inPathParameters = false
 			activePathParam = ""
 		}
 
 		if strings.HasPrefix(cleanLine, "- ") {
 			itemLine := strings.TrimSpace(strings.TrimPrefix(cleanLine, "- "))
-			if ic := strings.IndexByte(itemLine, ':'); ic > 0 {
-				ik := unquoteYAMLKey(itemLine[:ic])
-				iv := unquoteYAMLKey(itemLine[ic+1:])
+			if ik, iv, ok := splitYAMLKeyValue(itemLine); ok {
 				if ik == "name" {
-					setActiveParam(iv)
+					setActiveParam(unquoteYAMLKey(iv))
+				} else if ik == "type" && iv != "" {
+					setParamType(strings.ToLower(unquoteYAMLKey(iv)))
 				}
 			}
 			continue

@@ -217,6 +217,62 @@ func loadOpenAPIDoc(ctx context.Context, targetDir, baseURL, openAPIURL string) 
 	return doc
 }
 
+func loadAndValidateOpenAPISpec(
+	ctx context.Context,
+	targetDir string,
+	baseURL string,
+	m types.BoilerplateManifest,
+	stages []string,
+	stageErrors *[]string,
+) (doc []byte, source string, configuredMissing bool, err error) {
+	if targetDir == "" && strings.TrimSpace(baseURL) == "" {
+		return nil, "", false, nil
+	}
+	doc, source, configuredMissing, err = inventory.LoadOpenAPISpec(ctx, inventory.LoadOpenAPIOptions{
+		TargetDir:        targetDir,
+		BaseURL:          baseURL,
+		ConfiguredURL:    m.OpenAPIURL,
+		AutoDiscoverHTTP: strings.TrimSpace(baseURL) != "",
+	})
+	trimmedCfg := strings.TrimSpace(m.OpenAPIURL)
+	if trimmedCfg != "" && (configuredMissing || err != nil) {
+		localRejected := errors.Is(err, inventory.ErrOpenAPIContainment) || errors.Is(err, inventory.ErrOpenAPILocalRead)
+		dynamicRun := (stageEnabled(stages, "dast") || stageEnabled(stages, "pentest")) && strings.TrimSpace(baseURL) != ""
+		if localRejected || dynamicRun {
+			if stageErrors != nil {
+				if err != nil {
+					*stageErrors = append(*stageErrors, fmt.Sprintf("Configured OpenAPI spec %q failed to load: %v", trimmedCfg, err))
+				} else {
+					*stageErrors = append(*stageErrors, fmt.Sprintf("Configured OpenAPI spec %q is missing", trimmedCfg))
+				}
+			}
+		}
+	}
+	return doc, source, configuredMissing, err
+}
+
+func configureDASTOptions(
+	baseURL string,
+	m types.BoilerplateManifest,
+	bearerToken string,
+	stages []string,
+	execMode runner.ExecutionMode,
+	targetDir string,
+	openAPIDoc []byte,
+	openAPISource string,
+	configuredMissing bool,
+) dast.DASTOptions {
+	dastOpts := buildDASTOptions(baseURL, m, bearerToken, stages, execMode)
+	dastOpts.TargetDir = targetDir
+	dastOpts.OpenAPISpecBytes = openAPIDoc
+	if len(openAPIDoc) > 0 && openAPISource != "" {
+		dastOpts.OpenAPIURL = openAPISource
+	} else if len(openAPIDoc) == 0 && configuredMissing {
+		dastOpts.OpenAPIURL = ""
+	}
+	return dastOpts
+}
+
 func acquireDASTBearerToken(baseURL string, m types.BoilerplateManifest, stageErrors *[]string) string {
 	if m.Capabilities.Auth == nil {
 		return ""
@@ -664,16 +720,7 @@ func main() {
 	if targetDir != "" {
 		sourceFiles = collectSourceFiles(targetDir, m.Language)
 	}
-	var openAPIDoc []byte
-	var openAPISource string
-	if targetDir != "" || *urlFlag != "" {
-		openAPIDoc, openAPISource, _, _ = inventory.LoadOpenAPISpec(ctx, inventory.LoadOpenAPIOptions{
-			TargetDir:        targetDir,
-			BaseURL:          *urlFlag,
-			ConfiguredURL:    m.OpenAPIURL,
-			AutoDiscoverHTTP: *urlFlag != "",
-		})
-	}
+	openAPIDoc, openAPISource, openAPIConfiguredMissing, _ := loadAndValidateOpenAPISpec(ctx, targetDir, *urlFlag, m, stages, &stageErrors)
 
 	if targetDir != "" {
 		runGraphAndArchitectureStageWithInputs(ctx, targetDir, m, stages, execMode, *onlineEnrichFlag, openAPIDoc, sourceFiles, &card, &stageErrors)
@@ -696,12 +743,7 @@ func main() {
 	var dastTestedOps []string
 	if *urlFlag != "" && hasStage("dast") {
 		bearerToken := acquireDASTBearerToken(*urlFlag, m, &stageErrors)
-		dastOpts := buildDASTOptions(*urlFlag, m, bearerToken, stages, execMode)
-		dastOpts.TargetDir = targetDir
-		dastOpts.OpenAPISpecBytes = openAPIDoc
-		if len(openAPIDoc) > 0 && openAPISource != "" {
-			dastOpts.OpenAPIURL = openAPISource
-		}
+		dastOpts := configureDASTOptions(*urlFlag, m, bearerToken, stages, execMode, targetDir, openAPIDoc, openAPISource, openAPIConfiguredMissing)
 		dOutcome, err := dast.RunDASTSuiteWithOutcome(ctx, dastOpts, nil)
 		if err != nil {
 			stageErrors = append(stageErrors, fmt.Sprintf("DAST stage execution error: %v", err))

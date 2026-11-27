@@ -393,3 +393,105 @@ end
 		}
 	}
 }
+
+func TestOpenAPIYAMLColonAction_FourSpaceIndent_AndEmptyConfiguredFile(t *testing.T) {
+	// 1. Path keys containing literal colons (/items/{id}:archive) must not be truncated.
+	colonYAML := []byte(`openapi: 3.0.0
+paths:
+  /items/{id}:archive:
+    post:
+      responses:
+        '200':
+          description: archived
+  "/orders/{id}:cancel":
+    post:
+      responses:
+        '200':
+          description: cancelled
+`)
+	colonOps, err := inventory.ParseOpenAPIOperations(colonYAML, types.BoilerplateManifest{})
+	if err != nil {
+		t.Fatalf("ParseOpenAPIOperations(colonYAML) failed: %v", err)
+	}
+	byKey := make(map[string]types.APIOperation, len(colonOps))
+	for _, op := range colonOps {
+		byKey[inventory.OperationKey(op.Method, op.PathTemplate)] = op
+	}
+	archiveOp, ok := byKey["POST /items/{}:archive"]
+	if !ok {
+		t.Fatalf("expected POST /items/{}:archive without colon truncation, got %+v", colonOps)
+	}
+	if archiveOp.ConcretePath != "/items/00000000-0000-0000-0000-000000000001:archive" {
+		t.Fatalf("unexpected ConcretePath for /items/{id}:archive: %q", archiveOp.ConcretePath)
+	}
+	if _, ok := byKey["POST /orders/{}:cancel"]; !ok {
+		t.Fatalf("expected quoted POST /orders/{}:cancel, got %+v", colonOps)
+	}
+
+	// 2. 4-space indented YAML parameters are detected dynamically instead of hardcoding +2.
+	fourSpaceYAML := []byte(`openapi: 3.0.0
+paths:
+    /invoices/{id}:
+        get:
+            summary: Get invoice
+            parameters:
+                - name: id
+                  in: path
+                  schema:
+                      type: integer
+            responses:
+                '200':
+                    description: ok
+`)
+	fourOps, err := inventory.ParseOpenAPIOperations(fourSpaceYAML, types.BoilerplateManifest{})
+	if err != nil || len(fourOps) != 1 {
+		t.Fatalf("ParseOpenAPIOperations(fourSpaceYAML) failed: ops=%+v err=%v", fourOps, err)
+	}
+	if fourOps[0].PathTemplate != "/invoices/{}" || fourOps[0].ConcretePath != "/invoices/1" {
+		t.Fatalf("expected 4-space indented integer id materialized as /invoices/1, got %+v", fourOps[0])
+	}
+
+	// 3. Explicit 0-byte local ConfiguredURL fails closed without falling through to HTTP BaseURL,
+	// while local auto-discovery skips empty candidates.
+	targetDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(targetDir, "specs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "specs", "empty.json"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "openapi.json"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fallbackYAML := "openapi: 3.0.0\npaths:\n  /health:\n    get:\n"
+	if err := os.WriteFile(filepath.Join(targetDir, "openapi.yaml"), []byte(fallbackYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	httpHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"openapi":"3.0.0","paths":{"/from-http":{"get":{}}}}`))
+	}))
+	defer srv.Close()
+
+	doc, _, missing, err := inventory.LoadOpenAPISpec(context.Background(), inventory.LoadOpenAPIOptions{
+		TargetDir:     targetDir,
+		BaseURL:       srv.URL,
+		ConfiguredURL: "/specs/empty.json",
+	})
+	if len(doc) != 0 || !missing || err == nil {
+		t.Fatalf("expected 0-byte explicit ConfiguredURL to fail closed, got len=%d missing=%v err=%v", len(doc), missing, err)
+	}
+	if httpHits != 0 {
+		t.Fatalf("expected 0 HTTP requests when explicit local ConfiguredURL is 0 bytes, got %d", httpHits)
+	}
+
+	autoDoc, autoSrc, autoMissing, autoErr := inventory.LoadOpenAPISpec(context.Background(), inventory.LoadOpenAPIOptions{
+		TargetDir: targetDir,
+	})
+	if autoErr != nil || autoMissing || autoSrc != "openapi.yaml" || string(autoDoc) != fallbackYAML {
+		t.Fatalf("expected auto-discovery to skip 0-byte openapi.json and load openapi.yaml, got src=%q missing=%v err=%v", autoSrc, autoMissing, autoErr)
+	}
+}

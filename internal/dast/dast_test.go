@@ -393,3 +393,69 @@ func TestSchemathesisStatefulAndJUnitCoverage(t *testing.T) {
 		t.Fatalf("expected 3 Docker commands with staged spec, got %d", len(dockerStagedCmds))
 	}
 }
+
+func TestSchemathesisNonZeroExitEmptyJUnitAndSkippedTestcase(t *testing.T) {
+	// 1. Skipped testcases (<skipped/>) must NOT be recorded in testedOps.
+	rawWithSkip := []byte(`<testsuite name="schemathesis" tests="3" skipped="2">
+  <testcase name="GET /v1/ok" time="0.05"/>
+  <testcase name="GET /v1/skip"><skipped/></testcase>
+  <testcase name="POST /v1/skip-msg"><skipped message="no examples"/></testcase>
+</testsuite>`)
+	findings, testedOps, err := dast.ParseSchemathesisJUnitXML(rawWithSkip)
+	if err != nil {
+		t.Fatalf("ParseSchemathesisJUnitXML failed: %v", err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings for passing+skipped suite, got %+v", findings)
+	}
+	wantOps := []string{"GET /v1/ok"}
+	if !reflect.DeepEqual(testedOps, wantOps) {
+		t.Fatalf("expected testedOps %v (excluding skipped), got %v", wantOps, testedOps)
+	}
+
+	// 2. Empty passing JUnit XML (<testsuite tests="0"/>) combined with ExitCode: 1 must emit a finding.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/openapi.json" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"openapi":"3.0.0","info":{"title":"API","version":"1.0"},"paths":{}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	emptySuiteXML := []byte(`<testsuite tests="0"/>`)
+	callIdx := 0
+	outcome, err := dast.RunDASTSuiteWithOutcome(context.Background(), dast.DASTOptions{
+		BaseURL:        srv.URL,
+		RequireOpenAPI: true,
+		Mode:           runner.ModeLocal,
+	}, func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		callIdx++
+		if callIdx == 3 {
+			for _, a := range cmd.Args {
+				if strings.HasPrefix(a, "--junit-xml=") {
+					junitPath := strings.TrimPrefix(a, "--junit-xml=")
+					if wErr := os.WriteFile(junitPath, emptySuiteXML, 0o644); wErr != nil {
+						t.Fatalf("failed to write empty JUnit XML: %v", wErr)
+					}
+				}
+			}
+			return runner.ToolExecutionResult{
+				ExitCode: 1,
+				OK:       false,
+				Stdout:   "Schema loading failed with internal error",
+			}, nil
+		}
+		return runner.ToolExecutionResult{ExitCode: 0, OK: true}, nil
+	})
+	if err != nil {
+		t.Fatalf("RunDASTSuiteWithOutcome failed: %v", err)
+	}
+	if len(outcome.TestedOperationIDs) != 0 {
+		t.Fatalf("expected 0 tested operations for empty testsuite, got %v", outcome.TestedOperationIDs)
+	}
+	if len(outcome.Findings) != 1 || outcome.Findings[0].Tool != "schemathesis" || outcome.Findings[0].Severity != types.SeverityHigh {
+		t.Fatalf("expected 1 high-severity schemathesis fallback finding on ExitCode=1 with empty JUnit XML, got %+v", outcome.Findings)
+	}
+}
