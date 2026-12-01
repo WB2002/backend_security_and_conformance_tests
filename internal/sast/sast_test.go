@@ -708,3 +708,103 @@ func TestRunSASTSuiteWithOptions_PolyglotDispatchAndParseErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestScanOfflineSecrets_DetectsProviderAndAIKeysRespectingAllowlist(t *testing.T) {
+	repo := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repo, ".gitleaks.toml"), []byte("[allowlist]\npaths = ['''\\.env\\.example$''']\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, ".env.example"), []byte("OPENAI_API_KEY=sk-proj-"+"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(repo, "src"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo, "src/config.ts"), []byte(
+		"export const ai = 'sk-ant-api03-"+"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0';\n"+
+			"export const aws = 'AKIA"+"Z7X9Q2M4P8R6T1W3';\n",
+	), 0o644)
+
+	findings, err := sast.ScanOfflineSecrets(repo)
+	if err != nil {
+		t.Fatalf("ScanOfflineSecrets error: %v", err)
+	}
+	if len(findings) < 2 {
+		t.Fatalf("expected >= 2 secret findings in src/config.ts and 0 in .env.example, got %+v", findings)
+	}
+	for _, f := range findings {
+		if f.FilePath == ".env.example" {
+			t.Fatalf("allowlisted .env.example must not be flagged: %+v", f)
+		}
+		if f.Category != types.CategorySecret || f.Severity != types.SeverityCritical || f.CWE != "CWE-798" {
+			t.Fatalf("unexpected secret finding metadata: %+v", f)
+		}
+	}
+}
+
+func TestScanOfflineSecrets_AllProvidersSkipsDocExampleAndExternalSymlinks(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	outsideSecret := filepath.Join(outside, "leak.txt")
+	_ = os.WriteFile(outsideSecret, []byte("OPENAI=sk-proj-"+"X1y2Z3a4B5c6D7e8F9g0H1i2J3k4L5m6N7o8\n"), 0o644)
+	_ = os.Symlink(outsideSecret, filepath.Join(repo, "linked-secret.txt"))
+
+	// Directories that must be skipped
+	for _, dir := range []string{"node_modules/pkg", "vendor/pkg", "fixtures", ".git"} {
+		_ = os.MkdirAll(filepath.Join(repo, dir), 0o755)
+		_ = os.WriteFile(filepath.Join(repo, dir, "secret.txt"), []byte("sk-proj-"+"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8\n"), 0o644)
+	}
+
+	// Official AWS doc example key must be skipped
+	_ = os.WriteFile(filepath.Join(repo, "docs.md"), []byte("AWS_ACCESS_KEY_ID=AKIA"+"IOSFODNN7EXAMPLE\n"), 0o644)
+
+	// Real provider patterns
+	_ = os.WriteFile(filepath.Join(repo, "secrets.txt"), []byte(strings.Join([]string{
+		"gh1=ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+		"gh2=github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop",
+		"stripe=sk_live_" + "1234567890abcdefghijklmnop",
+		"slack=xoxb-" + "1234567890-1234567890-abcdef123456",
+		`{"private_key": "-----BEGIN ` + `PRIVATE KEY-----\nMIIE..."}`,
+		"-----BEGIN RSA " + "PRIVATE KEY-----",
+	}, "\n")+"\n"), 0o644)
+
+	findings, err := sast.ScanOfflineSecrets(repo)
+	if err != nil {
+		t.Fatalf("ScanOfflineSecrets error: %v", err)
+	}
+	if len(findings) != 6 {
+		t.Fatalf("expected exactly 6 findings in secrets.txt, got %d: %+v", len(findings), findings)
+	}
+	for _, f := range findings {
+		if f.FilePath != "secrets.txt" {
+			t.Fatalf("unexpected finding outside secrets.txt: %+v", f)
+		}
+	}
+}
+
+func TestRunSASTSuiteWithOptions_DeduplicatesOfflineSecretsAgainstGitleaks(t *testing.T) {
+	repo := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repo, "src"), 0o755)
+	_ = os.WriteFile(filepath.Join(repo, "src", "keys.ts"), []byte(
+		"const aws = 'AKIA"+"Z7X9Q2M4P8R6T1W3';\n"+
+			"const ai = 'sk-proj-"+"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';\n",
+	), 0o644)
+
+	mockExec := func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		if cmd.Binary == "gitleaks" {
+			return runner.ToolExecutionResult{
+				ExitCode: 1,
+				Stdout:   `[{"RuleID":"aws-access-token","Description":"AWS Key","File":"src/keys.ts","StartLine":1,"Fingerprint":"fp-1"}]`,
+			}, nil
+		}
+		return runner.ToolExecutionResult{ExitCode: 0}, nil
+	}
+
+	findings, err := sast.RunSASTSuiteWithOptions(context.Background(), repo, "", runner.ModeLocal, mockExec)
+	if err != nil {
+		t.Fatalf("RunSASTSuiteWithOptions error: %v", err)
+	}
+	secretCount := 0
+	for _, f := range findings {
+		if f.Category == types.CategorySecret {
+			secretCount++
+		}
+	}
+	if secretCount != 2 {
+		t.Fatalf("expected 2 deduplicated secret findings (1 gitleaks line 1 + 1 offline line 2), got %d: %+v", secretCount, findings)
+	}
+}

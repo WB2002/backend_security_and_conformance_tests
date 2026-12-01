@@ -91,6 +91,32 @@ func ParseAndValidateManifest(data []byte) (types.BoilerplateManifest, error) {
 		m.Capabilities.Upload.FieldName = "file"
 	}
 
+	if m.Capabilities.LLM != nil {
+		if m.Capabilities.LLM.Enabled && strings.TrimSpace(m.Capabilities.LLM.Path) == "" {
+			return m, fmt.Errorf("capabilities.llm.path is required when capabilities.llm.enabled is true")
+		}
+		if strings.TrimSpace(m.Capabilities.LLM.Method) == "" {
+			m.Capabilities.LLM.Method = "POST"
+		}
+		if strings.TrimSpace(m.Capabilities.LLM.PromptField) == "" {
+			m.Capabilities.LLM.PromptField = "prompt"
+		}
+	}
+
+	if m.Capabilities.IAST != nil {
+		if m.Capabilities.IAST.ListenPort < 0 || m.Capabilities.IAST.ListenPort > 65535 {
+			return m, fmt.Errorf("capabilities.iast.listenPort must be between 0 and 65535")
+		}
+	}
+
+	if m.Capabilities.Infra != nil {
+		for _, port := range m.Capabilities.Infra.ProbePorts {
+			if port < 1 || port > 65535 {
+				return m, fmt.Errorf("capabilities.infra.probePorts contains invalid port %d", port)
+			}
+		}
+	}
+
 	return m, nil
 }
 

@@ -58,6 +58,34 @@
             "runtimeStatsUrl": { "type": "string" },
             "gcTriggerUrl": { "type": "string" }
           }
+        },
+        "llm": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "method": { "type": "string", "default": "POST" },
+            "path": { "type": "string" },
+            "promptField": { "type": "string", "default": "prompt" },
+            "responsePath": { "type": "string" }
+          }
+        },
+        "iast": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "listenPort": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 }
+          }
+        },
+        "infra": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "tlsAddr": { "type": "string" },
+            "probePorts": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            }
+          }
         }
       }
     },

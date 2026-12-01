@@ -434,12 +434,33 @@ func RunSASTSuiteWithOptions(ctx context.Context, targetDir string, lang types.B
 	if err != nil {
 		return nil, fmt.Errorf("gitleaks execution failed: %w", err)
 	}
+	var gitleaksFindings []types.SecurityFinding
 	if strings.TrimSpace(gitleaksRes.Stdout) != "" {
 		f, pErr := ParseGitleaksOutput([]byte(gitleaksRes.Stdout), targetDir)
 		if pErr != nil {
 			return nil, pErr
 		}
+		gitleaksFindings = f
 		all = append(all, f...)
+	}
+
+	offlineSecretFindings, err := ScanOfflineSecrets(targetDir)
+	if err != nil {
+		return nil, fmt.Errorf("offline secret scan failed: %w", err)
+	}
+	if len(offlineSecretFindings) > 0 {
+		seenGitleaks := make(map[string]struct{}, len(gitleaksFindings))
+		for _, gf := range gitleaksFindings {
+			key := fmt.Sprintf("%s:%d", NormalizeRelativePath(gf.FilePath, targetDir), gf.Line)
+			seenGitleaks[key] = struct{}{}
+		}
+		for _, of := range offlineSecretFindings {
+			key := fmt.Sprintf("%s:%d", NormalizeRelativePath(of.FilePath, targetDir), of.Line)
+			if _, dup := seenGitleaks[key]; dup {
+				continue
+			}
+			all = append(all, of)
+		}
 	}
 
 	hygieneFindings, err := ScanGitRepoHygiene(targetDir)

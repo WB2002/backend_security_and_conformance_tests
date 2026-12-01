@@ -136,12 +136,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: ${{ vars.CONFORMANCE_REPO || format('{0}/backend_security_and_conformance_tests', github.repository_owner) }}
           path: .conformance-runner
           token: ${{ secrets.CONFORMANCE_REPO_TOKEN || github.token }}
+          persist-credentials: false
 
       - uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34
         with:
@@ -160,19 +164,19 @@ jobs:
           CONFORMANCE_AUDIT_BIN: ${{ github.workspace }}/.conformance-runner/bin/conformance-audit
         run: |
           ./scripts/ci/run-conformance-audit.sh \
-            --stages sast,graph,pentest,load \
+            --stages supplychain,sast,graph,pentest,load \
             --profile baseline \
             --output reports
 
       - name: Upload SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@ce28f5bb42b7a9f2c824e633a3f6ee835bab6858 # v3
         with:
           sarif_file: reports/<manifest-name>/results.sarif
 
       - name: Upload report bundle
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: conformance-report
           path: reports/
@@ -189,7 +193,7 @@ jobs:
 
 | Trigger | Suggested `--stages` |
 |---------|----------------------|
-| PR / push | `sast,graph,pentest,load` with `--profile baseline` |
+| PR / push | `supplychain,sast,graph,pentest,load` with `--profile baseline` |
 | Nightly `schedule` | `all` with `--profile soak` |
 | Fast pre-commit (optional) | `supplychain,sast,graph` only (no `--url`) |
 

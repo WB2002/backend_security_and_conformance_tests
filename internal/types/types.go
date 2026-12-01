@@ -34,6 +34,12 @@ const (
 	CategorySupplyChain  FindingCategory = "supply-chain"
 	CategoryResourceLeak FindingCategory = "resource-leak"
 	CategoryArchitecture FindingCategory = "architecture"
+	CategoryLicense      FindingCategory = "license"
+	CategoryProvenance   FindingCategory = "provenance"
+	CategoryIAST         FindingCategory = "iast"
+	CategoryInfra        FindingCategory = "infra"
+	CategoryCNAPP        FindingCategory = "cnapp"
+	CategoryAISecurity   FindingCategory = "ai-security"
 )
 
 type EndpointSpec struct {
@@ -102,6 +108,25 @@ type DiagnosticsCapability struct {
 	GCTriggerURL    string `json:"gcTriggerUrl,omitempty"`
 }
 
+type LLMCapability struct {
+	Enabled      bool   `json:"enabled"`
+	Method       string `json:"method,omitempty"`
+	Path         string `json:"path,omitempty"`
+	PromptField  string `json:"promptField,omitempty"`
+	ResponsePath string `json:"responsePath,omitempty"`
+}
+
+type IASTCapability struct {
+	Enabled    bool `json:"enabled"`
+	ListenPort int  `json:"listenPort,omitempty"`
+}
+
+type InfraCapability struct {
+	Enabled    bool   `json:"enabled"`
+	TLSAddr    string `json:"tlsAddr,omitempty"`
+	ProbePorts []int  `json:"probePorts,omitempty"`
+}
+
 type LayerDefinition struct {
 	Name         string   `json:"name"`
 	PathPrefixes []string `json:"pathPrefixes"`
@@ -133,6 +158,9 @@ type ManifestCapabilities struct {
 	GraphQL     *GraphQLCapability     `json:"graphql,omitempty"`
 	Upload      *UploadCapability      `json:"upload,omitempty"`
 	Diagnostics *DiagnosticsCapability `json:"diagnostics,omitempty"`
+	LLM         *LLMCapability         `json:"llm,omitempty"`
+	IAST        *IASTCapability        `json:"iast,omitempty"`
+	Infra       *InfraCapability       `json:"infra,omitempty"`
 }
 
 type BoilerplateManifest struct {
@@ -168,6 +196,9 @@ type SecurityFinding struct {
 	KEV         bool             `json:"kev,omitempty"`
 	EPSS        float64          `json:"epss,omitempty"`
 	CodeFlows   [][]CodeFlowStep `json:"codeFlows,omitempty"`
+	License     string           `json:"license,omitempty"`
+	OWASP       string           `json:"owasp,omitempty"`
+	Compliance  []string         `json:"compliance,omitempty"`
 }
 
 type GraphNode struct {
@@ -299,24 +330,68 @@ type EgressViolation struct {
 	Reason      string `json:"reason,omitempty"`
 }
 
+type PolicyRule struct {
+	ID            string          `json:"id"`
+	Description   string          `json:"description,omitempty"`
+	Category      FindingCategory `json:"category,omitempty"`
+	Severity      Severity        `json:"severity,omitempty"`
+	CWE           string          `json:"cwe,omitempty"`
+	OWASP         string          `json:"owasp,omitempty"`
+	ReachableOnly bool            `json:"reachableOnly,omitempty"`
+	KEVOnly       bool            `json:"kevOnly,omitempty"`
+	MinEPSS       float64         `json:"minEpss,omitempty"`
+	License       string          `json:"license,omitempty"`
+	Action        string          `json:"action"` // "deny" | "warn"
+}
+
 type SecurityPolicy struct {
-	FailOnAnySourceCycle          bool    `json:"failOnAnySourceCycle"`
-	FailOnAnyPackageCycle         bool    `json:"failOnAnyPackageCycle"`
-	FailOnLayerViolation          bool    `json:"failOnLayerViolation"`
-	FailOnUnprotectedRoute        bool    `json:"failOnUnprotectedRoute"`
-	FailOnShadowRoute             bool    `json:"failOnShadowRoute"`
-	MaxCriticalFindings           int     `json:"maxCriticalFindings"`
-	MaxHighFindings               int     `json:"maxHighFindings"`
-	MaxMalwareFindings            int     `json:"maxMalwareFindings"`
-	MaxPenTestFailures            int     `json:"maxPenTestFailures"`
-	RequireLoadTestPass           bool    `json:"requireLoadTestPass"`
-	RequireMemoryOnSoak           bool    `json:"requireMemoryOnSoak"`
-	MaxMemoryDriftPercent         float64 `json:"maxMemoryDriftPercent"`
-	MaxRetainedMemoryDriftPercent float64 `json:"maxRetainedMemoryDriftPercent"`
-	MaxMemorySlopeBytesPerReq     float64 `json:"maxMemorySlopeBytesPerReq"`
-	MaxFDGrowth                   int     `json:"maxFdGrowth"`
-	MaxGoroutineGrowth            int     `json:"maxGoroutineGrowth"`
-	MaxEgressViolations           int     `json:"maxEgressViolations"`
+	FailOnAnySourceCycle          bool         `json:"failOnAnySourceCycle"`
+	FailOnAnyPackageCycle         bool         `json:"failOnAnyPackageCycle"`
+	FailOnLayerViolation          bool         `json:"failOnLayerViolation"`
+	FailOnUnprotectedRoute        bool         `json:"failOnUnprotectedRoute"`
+	FailOnShadowRoute             bool         `json:"failOnShadowRoute"`
+	MaxCriticalFindings           int          `json:"maxCriticalFindings"`
+	MaxHighFindings               int          `json:"maxHighFindings"`
+	MaxMalwareFindings            int          `json:"maxMalwareFindings"`
+	MaxPenTestFailures            int          `json:"maxPenTestFailures"`
+	RequireLoadTestPass           bool         `json:"requireLoadTestPass"`
+	RequireMemoryOnSoak           bool         `json:"requireMemoryOnSoak"`
+	MaxMemoryDriftPercent         float64      `json:"maxMemoryDriftPercent"`
+	MaxRetainedMemoryDriftPercent float64      `json:"maxRetainedMemoryDriftPercent"`
+	MaxMemorySlopeBytesPerReq     float64      `json:"maxMemorySlopeBytesPerReq"`
+	MaxFDGrowth                   int          `json:"maxFdGrowth"`
+	MaxGoroutineGrowth            int          `json:"maxGoroutineGrowth"`
+	MaxEgressViolations           int          `json:"maxEgressViolations"`
+	DeniedLicenses                []string     `json:"deniedLicenses,omitempty"`
+	AllowUnreachableHighSCA       bool         `json:"allowUnreachableHighSca"`
+	MaxMediumIaCFindings          int          `json:"maxMediumIacFindings"`
+	FailOnGhostRoute              bool         `json:"failOnGhostRoute"`
+	RequireProvenanceIfSigned     bool         `json:"requireProvenanceIfSigned"`
+	WaiverExpiryWarningDays       int          `json:"waiverExpiryWarningDays"`
+	Rules                         []PolicyRule `json:"rules,omitempty"`
+}
+
+type ControlStatus struct {
+	Framework    string `json:"framework"`
+	ControlID    string `json:"controlId"`
+	Title        string `json:"title"`
+	Status       string `json:"status"` // "pass" | "fail" | "not-evaluated"
+	FindingCount int    `json:"findingCount"`
+}
+
+type ComplianceSummary struct {
+	OverallPassed bool            `json:"overallPassed"`
+	Controls      []ControlStatus `json:"controls"`
+}
+
+type ProvenanceSummary struct {
+	SBOMPath       string            `json:"sbomPath,omitempty"`
+	StatementPath  string            `json:"statementPath,omitempty"`
+	SignaturePath  string            `json:"signaturePath,omitempty"`
+	SubjectDigests map[string]string `json:"subjectDigests,omitempty"`
+	Signed         bool              `json:"signed"`
+	Verified       bool              `json:"verified"`
+	BuilderID      string            `json:"builderId,omitempty"`
 }
 
 type SecurityWaiver struct {
@@ -334,6 +409,7 @@ type WaiverFile struct {
 type PolicyEvaluationResult struct {
 	Passed     bool     `json:"passed"`
 	Violations []string `json:"violations"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
 type ConformanceScorecard struct {
@@ -344,7 +420,10 @@ type ConformanceScorecard struct {
 	SourceGraph      DependencyGraph      `json:"sourceGraph"`
 	PackageGraph     DependencyGraph      `json:"packageGraph"`
 	PenTestResults   []PenTestCheckResult `json:"penTestResults"`
+	InfraResults     []PenTestCheckResult `json:"infraResults,omitempty"`
 	LoadTest         *LoadTestSummary     `json:"loadTest,omitempty"`
 	MemoryAnalysis   *MemoryLeakAnalysis  `json:"memoryAnalysis,omitempty"`
 	EgressViolations []EgressViolation    `json:"egressViolations,omitempty"`
+	Compliance       *ComplianceSummary   `json:"compliance,omitempty"`
+	Provenance       *ProvenanceSummary   `json:"provenance,omitempty"`
 }
