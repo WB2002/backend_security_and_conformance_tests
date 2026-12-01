@@ -1507,3 +1507,176 @@ func scanGitModules(targetDir string) []types.SecurityFinding {
 	}
 	return findings
 }
+
+var (
+	reGitLabImageLatest   = regexp.MustCompile(`(?i)^\s*(?:-\s*)?(?:image|name)\s*:\s*["']?([^\s"'#]+:latest)(?:["']|\s|#|$)`)
+	reGitLabTLSDisabled   = regexp.MustCompile(`(?i)^\s*GIT_SSL_NO_VERIFY\s*:\s*["']?(true|1)["']?(?:\s|#|$)`)
+	reGHAPersistCredFalse = regexp.MustCompile(`(?i)^\s*persist-credentials\s*:\s*["']?false["']?(?:\s|#|$)`)
+)
+
+func readFileContained(rootDir, relPath string, maxBytes int64) ([]byte, error) {
+	rootReal, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	rootReal = filepath.Clean(rootReal)
+	candidate := filepath.Join(rootReal, relPath)
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return nil, err
+	}
+	resolved = filepath.Clean(resolved)
+	if resolved != rootReal && !strings.HasPrefix(resolved, rootReal+string(os.PathSeparator)) {
+		return nil, fmt.Errorf("path %q escapes root directory", relPath)
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("path %q is a directory", relPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds %d byte cap", relPath, maxBytes)
+	}
+	return data, nil
+}
+
+// scanGitLabCI checks .gitlab-ci.yml for unpinned :latest images, disabled TLS
+// verification (GIT_SSL_NO_VERIFY), and pipe-to-shell dropper patterns.
+func scanGitLabCI(targetDir string) []types.SecurityFinding {
+	data, err := readFileContained(targetDir, ".gitlab-ci.yml", maxTextFileBytes)
+	if err != nil {
+		return nil
+	}
+	var findings []types.SecurityFinding
+	lines := strings.Split(string(data), "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if m := reGitLabImageLatest.FindStringSubmatch(line); len(m) > 1 {
+			findings = append(findings, types.SecurityFinding{
+				ID:          "supplychain-gitlab-unpinned-image",
+				Category:    types.CategorySupplyChain,
+				Tool:        "supplychain",
+				Severity:    types.SeverityMedium,
+				Title:       fmt.Sprintf("Unpinned :latest container image %q in .gitlab-ci.yml", m[1]),
+				Description: fmt.Sprintf("Line %d of .gitlab-ci.yml uses mutable tag %q; pin to an immutable version or SHA-256 digest.", i+1, m[1]),
+				FilePath:    ".gitlab-ci.yml",
+				Line:        i + 1,
+				CWE:         "CWE-829",
+			})
+		}
+		if reGitLabTLSDisabled.MatchString(line) {
+			findings = append(findings, types.SecurityFinding{
+				ID:          "supplychain-gitlab-tls-disabled",
+				Category:    types.CategorySupplyChain,
+				Tool:        "supplychain",
+				Severity:    types.SeverityHigh,
+				Title:       "TLS certificate verification disabled via GIT_SSL_NO_VERIFY in .gitlab-ci.yml",
+				Description: fmt.Sprintf("Line %d of .gitlab-ci.yml disables Git TLS verification, enabling MITM attacks on repository clones.", i+1),
+				FilePath:    ".gitlab-ci.yml",
+				Line:        i + 1,
+				CWE:         "CWE-295",
+			})
+		}
+		if rePipeToShell.MatchString(line) {
+			reason := strings.Join([]string{"Remote script pipe-to-shell dropper (curl/wget", "sh/bash)"}, " | ")
+			findings = append(findings, types.SecurityFinding{
+				ID:          "malware-shell-dropper-or-exfil",
+				Category:    types.CategoryMalware,
+				Tool:        "supplychain",
+				Severity:    types.SeverityCritical,
+				Title:       fmt.Sprintf("%s in .gitlab-ci.yml", reason),
+				Description: fmt.Sprintf("Detected pipe-to-shell command on line %d of .gitlab-ci.yml.", i+1),
+				FilePath:    ".gitlab-ci.yml",
+				Line:        i + 1,
+				CWE:         "CWE-506",
+			})
+		}
+	}
+	return findings
+}
+
+// checkGHACheckoutPersistCredentials inspects the YAML step containing an
+// actions/checkout uses: directive and flags it if persist-credentials: false
+// is not explicitly configured in its with: block.
+func checkGHACheckoutPersistCredentials(lines []string, usesLineIdx int, relPath string) *types.SecurityFinding {
+	usesLine := lines[usesLineIdx]
+	usesTrimmed := strings.TrimSpace(usesLine)
+	usesIndent := len(usesLine) - len(strings.TrimLeft(usesLine, " "))
+
+	// Determine the YAML list-item ("- ") base indent for this step.
+	stepListIndent := usesIndent
+	stepStart := usesLineIdx
+	if !strings.HasPrefix(usesTrimmed, "- ") {
+		for j := usesLineIdx - 1; j >= 0; j-- {
+			t := strings.TrimSpace(lines[j])
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
+			}
+			ind := len(lines[j]) - len(strings.TrimLeft(lines[j], " "))
+			if ind < usesIndent {
+				if strings.HasPrefix(t, "- ") {
+					stepListIndent = ind
+					stepStart = j
+				}
+				break
+			}
+		}
+	}
+
+	// Scan from stepStart forward until the next step item or outer block.
+	inWith := false
+	withIndent := -1
+	for j := stepStart; j < len(lines); j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		ind := len(lines[j]) - len(strings.TrimLeft(lines[j], " "))
+		if j > stepStart {
+			if ind < stepListIndent {
+				break
+			}
+			if ind == stepListIndent && strings.HasPrefix(t, "- ") {
+				break
+			}
+		}
+		if inWith && ind <= withIndent {
+			inWith = false
+		}
+		cleaned := strings.TrimSpace(strings.TrimPrefix(t, "- "))
+		if strings.HasPrefix(cleaned, "with:") {
+			inWith = true
+			withIndent = ind
+			continue
+		}
+		if inWith && reGHAPersistCredFalse.MatchString(lines[j]) {
+			return nil
+		}
+	}
+
+	return &types.SecurityFinding{
+		ID:          "supplychain-github-actions-persist-credentials",
+		Category:    types.CategorySupplyChain,
+		Tool:        "supplychain",
+		Severity:    types.SeverityMedium,
+		Title:       fmt.Sprintf("actions/checkout without persist-credentials: false in %s", relPath),
+		Description: "actions/checkout persists the GITHUB_TOKEN in .git/config by default; set 'persist-credentials: false' under 'with:' to prevent credential theft by subsequent steps.",
+		FilePath:    relPath,
+		Line:        usesLineIdx + 1,
+		CWE:         "CWE-522",
+	}
+}

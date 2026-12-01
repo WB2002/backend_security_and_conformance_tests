@@ -189,8 +189,20 @@ func ScanRepositoryWithOptions(ctx context.Context, targetDir string, lang types
 	// Check 6: Direct dependency typosquatting & optional deps.dev package age enrichment.
 	findings = append(findings, scanTyposquattingAndAge(ctx, targetDir, opts)...)
 
-	// Check 7: GitHub Actions workflow injection, 40-char SHA pinning, permissions, and .gitmodules hijack.
+	// Check 7: GitHub Actions workflow injection, 40-char SHA pinning, permissions, persist-credentials, GitLab CI, and .gitmodules hijack.
 	findings = append(findings, scanGitHubWorkflows(targetDir)...)
+	for _, gf := range scanGitLabCI(targetDir) {
+		dup := false
+		for _, existing := range findings {
+			if existing.ID == gf.ID && existing.FilePath == gf.FilePath && existing.Line == gf.Line {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			findings = append(findings, gf)
+		}
+	}
 	findings = append(findings, scanGitModules(targetDir)...)
 
 	return findings, nil
@@ -254,7 +266,7 @@ func loadGitleaksAllowlistPaths(targetDir string) []*regexp.Regexp {
 }
 
 // hasUnquotedClosingBracket reports whether s contains a ']' character outside
-// TOML string literals (''', """, ', ") and '#' line comments.
+// TOML string literals (”', """, ', ") and '#' line comments.
 func hasUnquotedClosingBracket(s string) bool {
 	for i := 0; i < len(s); {
 		switch {
@@ -926,6 +938,12 @@ func scanGitHubWorkflows(targetDir string) []types.SecurityFinding {
 							Line:        i + 1,
 							CWE:         "CWE-829",
 						})
+					}
+					lowerAction := strings.ToLower(actionRef)
+					if lowerAction == "actions/checkout" || strings.HasPrefix(lowerAction, "actions/checkout@") {
+						if pcFinding := checkGHACheckoutPersistCredentials(lines, i, relPath); pcFinding != nil {
+							findings = append(findings, *pcFinding)
+						}
 					}
 				}
 			}

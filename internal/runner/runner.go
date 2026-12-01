@@ -31,6 +31,7 @@ const (
 	ToolSobelow      ToolName = "sobelow"
 	ToolYARA         ToolName = "yara"
 	ToolConftest     ToolName = "conftest"
+	ToolCosign       ToolName = "cosign"
 )
 
 type ExecutionMode string
@@ -66,6 +67,7 @@ var toolRegistry = map[ToolName]toolSpec{
 	ToolSobelow:      {LocalBinary: "sobelow"},
 	ToolYARA:         {LocalBinary: "yara", DockerImage: "blacktop/yara@sha256:10ec7fc0db0df35eeeb8c37163d07df7823c2d19886443f807a1859f5df5fee8", DefaultOffline: true, ReadOnlyRootFS: true},
 	ToolConftest:     {LocalBinary: "conftest", DockerImage: "openpolicyagent/conftest:v0.56.0", DefaultOffline: true, ReadOnlyRootFS: true},
+	ToolCosign:       {LocalBinary: "cosign", DockerImage: "gcr.io/projectsigstore/cosign:v2.4.1", ReadOnlyRootFS: true},
 }
 
 func PinnedToolImage(tool ToolName) string {
