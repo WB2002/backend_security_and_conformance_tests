@@ -1197,16 +1197,13 @@ func mapTrivyMisconfigToSemanticID(f types.SecurityFinding) string {
 
 func mergeAndDeduplicateFindings(staticFindings, trivyFindings []types.SecurityFinding, targetDir string) []types.SecurityFinding {
 	out := make([]types.SecurityFinding, 0, len(staticFindings)+len(trivyFindings))
-	seenByFileLine := make(map[string]struct{}, len(staticFindings))
 	seenByFileRule := make(map[string]struct{}, len(staticFindings))
+	seenExactTrivy := make(map[string]struct{}, len(trivyFindings))
 
 	for _, f := range staticFindings {
 		normPath := sast.NormalizeRelativePath(f.FilePath, targetDir)
 		f.FilePath = normPath
 		out = append(out, f)
-		if f.Line > 0 {
-			seenByFileLine[fmt.Sprintf("%s:%d", normPath, f.Line)] = struct{}{}
-		}
 		seenByFileRule[normPath+"::"+f.ID] = struct{}{}
 	}
 
@@ -1220,13 +1217,11 @@ func mergeAndDeduplicateFindings(staticFindings, trivyFindings []types.SecurityF
 			}
 			seenByFileRule[normPath+"::"+sem] = struct{}{}
 		}
-		if tf.Line > 0 {
-			key := fmt.Sprintf("%s:%d", normPath, tf.Line)
-			if _, dup := seenByFileLine[key]; dup {
-				continue
-			}
-			seenByFileLine[key] = struct{}{}
+		exactKey := fmt.Sprintf("%s::%s::%d", normPath, tf.ID, tf.Line)
+		if _, dup := seenExactTrivy[exactKey]; dup {
+			continue
 		}
+		seenExactTrivy[exactKey] = struct{}{}
 		out = append(out, tf)
 	}
 

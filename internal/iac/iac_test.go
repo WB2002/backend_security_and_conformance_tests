@@ -343,3 +343,75 @@ func TestScanRepository_TrivyDeduplicationAndSymlinkContainment(t *testing.T) {
 		t.Errorf("expected unique Trivy finding DS026 to be preserved, got %+v", findings)
 	}
 }
+
+func TestMergeAndDeduplicateFindings_PreservesDistinctTrivyRulesOnSameLine(t *testing.T) {
+	staticFindings := []types.SecurityFinding{
+		{
+			ID:       "iac-dockerfile-root-user",
+			Category: types.CategoryIaC,
+			Tool:     "iac-static",
+			Severity: types.SeverityHigh,
+			Title:    "Dockerfile runs container as root",
+			FilePath: "Dockerfile",
+			Line:     1,
+		},
+	}
+
+	trivyFindings := []types.SecurityFinding{
+		{
+			ID:       "trivy-iac-DS002-1",
+			Category: types.CategoryIaC,
+			Tool:     "trivy",
+			Severity: types.SeverityHigh,
+			Title:    "Specify at least 1 USER command in Dockerfile",
+			FilePath: "Dockerfile",
+			Line:     1,
+		},
+		{
+			ID:       "trivy-iac-DS026-2",
+			Category: types.CategoryIaC,
+			Tool:     "trivy",
+			Severity: types.SeverityLow,
+			Title:    "No HEALTHCHECK defined",
+			FilePath: "Dockerfile",
+			Line:     1,
+		},
+		{
+			ID:       "trivy-iac-DS029-3",
+			Category: types.CategoryIaC,
+			Tool:     "trivy",
+			Severity: types.SeverityMedium,
+			Title:    "apt-get missing --no-install-recommends",
+			FilePath: "Dockerfile",
+			Line:     1,
+		},
+		{
+			// Exact duplicate of DS029 on same file+line should be dropped.
+			ID:       "trivy-iac-DS029-3",
+			Category: types.CategoryIaC,
+			Tool:     "trivy",
+			Severity: types.SeverityMedium,
+			Title:    "apt-get missing --no-install-recommends",
+			FilePath: "Dockerfile",
+			Line:     1,
+		},
+	}
+
+	merged := mergeAndDeduplicateFindings(staticFindings, trivyFindings, "")
+
+	if len(merged) != 3 {
+		t.Fatalf("expected 3 findings (1 static + 2 distinct Trivy rules on line 1), got %d: %+v", len(merged), merged)
+	}
+	if findRule(merged, "iac-dockerfile-root-user") == nil {
+		t.Errorf("missing static finding iac-dockerfile-root-user")
+	}
+	if findRule(merged, "trivy-iac-DS002-1") != nil {
+		t.Errorf("expected Trivy DS002 matching static iac-dockerfile-root-user to be deduplicated")
+	}
+	if findRule(merged, "trivy-iac-DS026-2") == nil {
+		t.Errorf("expected distinct Trivy finding DS026 on line 1 to be preserved")
+	}
+	if findRule(merged, "trivy-iac-DS029-3") == nil {
+		t.Errorf("expected distinct Trivy finding DS029 on line 1 to be preserved")
+	}
+}
