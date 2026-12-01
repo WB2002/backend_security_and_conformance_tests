@@ -173,6 +173,9 @@ func RunOptionalRegoPolicies(
 
 	rawOut := strings.TrimSpace(res.Stdout)
 	if rawOut == "" {
+		if res.ExitCode != 0 {
+			return nil, nil, fmt.Errorf("conftest exited with code %d and empty stdout: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+		}
 		return nil, nil, nil
 	}
 	var parsed []conftestResult

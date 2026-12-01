@@ -605,4 +605,17 @@ func TestRunOptionalRegoPolicies(t *testing.T) {
 	if len(warns) != 1 || !strings.Contains(warns[0], "warn msg") {
 		t.Fatalf("expected 1 rego warning, got %v", warns)
 	}
+
+	// Non-zero exit with empty stdout and stderr error must fail closed (never silently pass).
+	failExec := func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		return runner.ToolExecutionResult{
+			ExitCode: 1,
+			Stdout:   "",
+			Stderr:   "rego_parse_error: unexpected eof token",
+		}, nil
+	}
+	_, _, err = policy.RunOptionalRegoPolicies(context.Background(), repoDir, scPath, runner.ModeLocal, failExec)
+	if err == nil || !strings.Contains(err.Error(), "rego_parse_error") || !strings.Contains(err.Error(), "code 1") {
+		t.Fatalf("expected error containing exit code and stderr when conftest exits 1 with empty stdout, got: %v", err)
+	}
 }
