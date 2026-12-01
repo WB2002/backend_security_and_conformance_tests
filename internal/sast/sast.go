@@ -295,6 +295,13 @@ type trivyResponse struct {
 			Match     string `json:"Match"`
 			StartLine int    `json:"StartLine"`
 		} `json:"Secrets"`
+		Licenses []struct {
+			Severity string `json:"Severity"`
+			Category string `json:"Category"`
+			PkgName  string `json:"PkgName"`
+			FilePath string `json:"FilePath"`
+			Name     string `json:"Name"`
+		} `json:"Licenses"`
 	} `json:"Results"`
 }
 
@@ -357,6 +364,40 @@ func ParseTrivyFSOutput(rawJSON []byte, targetDir string) ([]types.SecurityFindi
 				FilePath:    relTarget,
 				Line:        sec.StartLine,
 				CWE:         "CWE-798",
+			})
+		}
+		for i, lic := range res.Licenses {
+			licName := strings.TrimSpace(lic.Name)
+			if licName == "" {
+				continue
+			}
+			pkgName := strings.TrimSpace(lic.PkgName)
+			sev := types.SeverityInfo
+			if strings.TrimSpace(lic.Severity) != "" {
+				sev = mapSeverity(lic.Severity)
+			}
+			licFile := relTarget
+			if fp := strings.TrimSpace(lic.FilePath); fp != "" {
+				licFile = NormalizeRelativePath(fp, targetDir)
+			}
+			title := fmt.Sprintf("License %s", licName)
+			if pkgName != "" {
+				title = fmt.Sprintf("License %s on %s", licName, pkgName)
+			}
+			desc := fmt.Sprintf("Detected license %s", licName)
+			if cat := strings.TrimSpace(lic.Category); cat != "" {
+				desc = fmt.Sprintf("Detected %s license %s", cat, licName)
+			}
+			findings = append(findings, types.SecurityFinding{
+				ID:          fmt.Sprintf("trivy-license-%s-%s-%d", pkgName, licName, i+1),
+				Category:    types.CategoryLicense,
+				Tool:        "trivy",
+				Severity:    sev,
+				Title:       title,
+				Description: desc,
+				FilePath:    licFile,
+				PackageName: pkgName,
+				License:     licName,
 			})
 		}
 	}
@@ -471,7 +512,7 @@ func RunSASTSuiteWithOptions(ctx context.Context, targetDir string, lang types.B
 
 	trivyRes, err := runner.RunTool(ctx, runner.ToolInvocationOptions{
 		Tool:             runner.ToolTrivy,
-		Args:             []string{"fs", "--scanners", "vuln,misconfig,secret", "--format", "json", "--quiet", "--skip-dirs", "node_modules,dist,.git,.conformance-runner,.worktrees,.tsd-emit,coverage", scanPathFor(runner.ToolTrivy)},
+		Args:             []string{"fs", "--scanners", "vuln,misconfig,secret,license", "--format", "json", "--quiet", "--skip-dirs", "node_modules,dist,.git,.conformance-runner,.worktrees,.tsd-emit,coverage", scanPathFor(runner.ToolTrivy)},
 		TargetDir:        targetDir,
 		Mode:             mode,
 		AllowedExitCodes: []int{0, 1},

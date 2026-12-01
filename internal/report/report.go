@@ -12,12 +12,23 @@ import (
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/types"
 )
 
+type ExtraBundleArtifacts struct {
+	SBOM                []byte
+	CNAPPPoliciesYAML   []byte
+	ProvenanceStatement []byte
+	ProvenanceSignature []byte
+}
+
 type ReportBundlePaths struct {
-	ScorecardPath string
-	ChecksumPath  string
-	SARIFPath     string
-	MermaidPath   string
-	HTMLPath      string
+	ScorecardPath  string
+	ChecksumPath   string
+	SARIFPath      string
+	MermaidPath    string
+	HTMLPath       string
+	SBOMPath       string
+	CNAPPPath      string
+	ProvenancePath string
+	SignaturePath  string
 }
 
 func sanitizeMermaidID(raw string) string {
@@ -485,6 +496,10 @@ if (typeof cytoscape !== 'undefined') {
 }
 
 func WriteReportBundle(outputDir string, card types.ConformanceScorecard, policyRes types.PolicyEvaluationResult) (ReportBundlePaths, error) {
+	return WriteReportBundleWithArtifacts(outputDir, card, policyRes, ExtraBundleArtifacts{})
+}
+
+func WriteReportBundleWithArtifacts(outputDir string, card types.ConformanceScorecard, policyRes types.PolicyEvaluationResult, extra ExtraBundleArtifacts) (ReportBundlePaths, error) {
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return ReportBundlePaths{}, err
 	}
@@ -534,6 +549,31 @@ func WriteReportBundle(outputDir string, card types.ConformanceScorecard, policy
 	htmlContent := GenerateHTMLDashboard(card, policyRes)
 	if err := os.WriteFile(paths.HTMLPath, []byte(htmlContent), 0644); err != nil {
 		return paths, err
+	}
+
+	if len(extra.SBOM) > 0 {
+		paths.SBOMPath = filepath.Join(outputDir, "sbom.cdx.json")
+		if err := os.WriteFile(paths.SBOMPath, extra.SBOM, 0o644); err != nil {
+			return paths, err
+		}
+	}
+	if len(extra.CNAPPPoliciesYAML) > 0 {
+		paths.CNAPPPath = filepath.Join(outputDir, "cnapp-runtime-policies.yaml")
+		if err := os.WriteFile(paths.CNAPPPath, extra.CNAPPPoliciesYAML, 0o644); err != nil {
+			return paths, err
+		}
+	}
+	if len(extra.ProvenanceStatement) > 0 {
+		paths.ProvenancePath = filepath.Join(outputDir, "provenance.intoto.jsonl")
+		if err := os.WriteFile(paths.ProvenancePath, extra.ProvenanceStatement, 0o644); err != nil {
+			return paths, err
+		}
+	}
+	if len(extra.ProvenanceSignature) > 0 {
+		paths.SignaturePath = filepath.Join(outputDir, "provenance.intoto.sig.json")
+		if err := os.WriteFile(paths.SignaturePath, extra.ProvenanceSignature, 0o644); err != nil {
+			return paths, err
+		}
 	}
 
 	return paths, nil

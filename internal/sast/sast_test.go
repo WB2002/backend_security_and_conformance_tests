@@ -808,3 +808,48 @@ func TestRunSASTSuiteWithOptions_DeduplicatesOfflineSecretsAgainstGitleaks(t *te
 		t.Fatalf("expected 2 deduplicated secret findings (1 gitleaks line 1 + 1 offline line 2), got %d: %+v", secretCount, findings)
 	}
 }
+
+func TestTrivyFS_LicenseScannerAndParsing(t *testing.T) {
+	trivyJSON := []byte(`{
+		"Results": [
+			{
+				"Target": "package-lock.json",
+				"Licenses": [
+					{
+						"Severity": "HIGH",
+						"Category": "restricted",
+						"PkgName": "agpl-pkg",
+						"FilePath": "node_modules/agpl-pkg/LICENSE",
+						"Name": "AGPL-3.0-only"
+					}
+				]
+			}
+		]
+	}`)
+	findings, err := sast.ParseTrivyFSOutput(trivyJSON, "")
+	if err != nil {
+		t.Fatalf("ParseTrivyFSOutput error: %v", err)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 license finding, got %d (%+v)", len(findings), findings)
+	}
+	f := findings[0]
+	if f.Category != types.CategoryLicense || f.License != "AGPL-3.0-only" || f.PackageName != "agpl-pkg" || f.Tool != "trivy" {
+		t.Fatalf("unexpected license finding: %+v", f)
+	}
+
+	repo := t.TempDir()
+	var trivyArgs []string
+	mockExec := func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		if cmd.Binary == "trivy" {
+			trivyArgs = cmd.Args
+		}
+		return runner.ToolExecutionResult{ExitCode: 0}, nil
+	}
+	if _, err := sast.RunSASTSuiteWithOptions(context.Background(), repo, types.LangGo, runner.ModeLocal, mockExec); err != nil {
+		t.Fatalf("RunSASTSuiteWithOptions error: %v", err)
+	}
+	if !slices.Contains(trivyArgs, "vuln,misconfig,secret,license") {
+		t.Fatalf("expected trivy fs to pass --scanners vuln,misconfig,secret,license, got %v", trivyArgs)
+	}
+}

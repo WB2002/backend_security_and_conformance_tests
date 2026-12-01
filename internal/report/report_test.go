@@ -206,4 +206,61 @@ func TestReportSARIFCodeFlowsAndDashboardEnrichments(t *testing.T) {
 	}
 }
 
+func TestWriteReportBundleWithArtifacts(t *testing.T) {
+	tmpDir := t.TempDir()
+	card := types.ConformanceScorecard{
+		TargetName: "go-api",
+		Language:   types.LangGo,
+		Timestamp:  "2026-12-01T00:00:00Z",
+	}
+	polRes := policy.EvaluateSecurityPolicy(card, policy.StrictSecurityPolicy())
 
+	sbomData := []byte(`{"bomFormat":"CycloneDX","specVersion":"1.5","components":[]}`)
+	cnappData := []byte("apiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\n")
+	provData := []byte(`{"_type":"https://in-toto.io/Statement/v1"}`)
+	sigData := []byte(`{"alg":"Ed25519","sig":"deadbeef"}`)
+
+	paths, err := report.WriteReportBundleWithArtifacts(tmpDir, card, polRes, report.ExtraBundleArtifacts{
+		SBOM:                sbomData,
+		CNAPPPoliciesYAML:   cnappData,
+		ProvenanceStatement: provData,
+		ProvenanceSignature: sigData,
+	})
+	if err != nil {
+		t.Fatalf("WriteReportBundleWithArtifacts failed: %v", err)
+	}
+
+	checks := []struct {
+		name string
+		path string
+		want string
+		file string
+	}{
+		{"SBOMPath", paths.SBOMPath, string(sbomData), "sbom.cdx.json"},
+		{"CNAPPPath", paths.CNAPPPath, string(cnappData), "cnapp-runtime-policies.yaml"},
+		{"ProvenancePath", paths.ProvenancePath, string(provData), "provenance.intoto.jsonl"},
+		{"SignaturePath", paths.SignaturePath, string(sigData), "provenance.intoto.sig.json"},
+	}
+	for _, tc := range checks {
+		if tc.path == "" || !strings.HasSuffix(tc.path, tc.file) {
+			t.Fatalf("expected %s ending with %q, got %q", tc.name, tc.file, tc.path)
+		}
+		got, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatalf("failed reading %s: %v", tc.path, err)
+		}
+		if string(got) != tc.want {
+			t.Fatalf("%s content mismatch: got %q, want %q", tc.name, string(got), tc.want)
+		}
+	}
+
+	// Empty ExtraBundleArtifacts should leave optional paths empty.
+	emptyDir := t.TempDir()
+	emptyPaths, err := report.WriteReportBundle(emptyDir, card, polRes)
+	if err != nil {
+		t.Fatalf("WriteReportBundle failed: %v", err)
+	}
+	if emptyPaths.SBOMPath != "" || emptyPaths.CNAPPPath != "" || emptyPaths.ProvenancePath != "" || emptyPaths.SignaturePath != "" {
+		t.Fatalf("expected empty optional paths for WriteReportBundle, got %+v", emptyPaths)
+	}
+}

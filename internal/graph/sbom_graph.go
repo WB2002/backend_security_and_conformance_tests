@@ -5,12 +5,16 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -54,17 +58,36 @@ func isKnownExploitedCVE(id string) bool {
 	return loadKEVCatalog()[strings.ToUpper(strings.TrimSpace(id))]
 }
 
+type cycloneDXLicenseObject struct {
+	ID   string `json:"id,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+type cycloneDXLicenseEntry struct {
+	License    *cycloneDXLicenseObject `json:"license,omitempty"`
+	Expression string                  `json:"expression,omitempty"`
+}
+
+type cycloneDXComponent struct {
+	Type     string                  `json:"type,omitempty"`
+	BomRef   string                  `json:"bom-ref,omitempty"`
+	Name     string                  `json:"name"`
+	Version  string                  `json:"version,omitempty"`
+	Purl     string                  `json:"purl,omitempty"`
+	Licenses []cycloneDXLicenseEntry `json:"licenses,omitempty"`
+}
+
+type cycloneDXDependency struct {
+	Ref       string   `json:"ref"`
+	DependsOn []string `json:"dependsOn,omitempty"`
+}
+
 type cycloneDXDoc struct {
-	Components []struct {
-		BomRef  string `json:"bom-ref"`
-		Name    string `json:"name"`
-		Version string `json:"version"`
-		Purl    string `json:"purl"`
-	} `json:"components"`
-	Dependencies []struct {
-		Ref       string   `json:"ref"`
-		DependsOn []string `json:"dependsOn"`
-	} `json:"dependencies"`
+	BOMFormat    string                `json:"bomFormat,omitempty"`
+	SpecVersion  string                `json:"specVersion,omitempty"`
+	Version      int                   `json:"version,omitempty"`
+	Components   []cycloneDXComponent  `json:"components"`
+	Dependencies []cycloneDXDependency `json:"dependencies"`
 }
 
 type osvVulnerability struct {
@@ -350,6 +373,7 @@ func ParseCycloneDXSBOMGraph(cdxJSON []byte, osvJSON []byte) (types.DependencyGr
 
 	nodeMap := make(map[string]*types.GraphNode)
 	nameVerToRef := make(map[string]string)
+	seenLicenses := make(map[string]bool)
 
 	for _, comp := range cdx.Components {
 		ref := comp.BomRef
@@ -371,6 +395,38 @@ func ParseCycloneDXSBOMGraph(cdxJSON []byte, osvJSON []byte) (types.DependencyGr
 		}
 		nameVerToRef[fmt.Sprintf("%s@%s", comp.Name, comp.Version)] = ref
 		nameVerToRef[comp.Name] = ref
+
+		for _, licEntry := range comp.Licenses {
+			licVal := ""
+			if licEntry.License != nil {
+				if id := strings.TrimSpace(licEntry.License.ID); id != "" {
+					licVal = id
+				} else if name := strings.TrimSpace(licEntry.License.Name); name != "" {
+					licVal = name
+				}
+			}
+			if licVal == "" {
+				licVal = strings.TrimSpace(licEntry.Expression)
+			}
+			if licVal == "" {
+				continue
+			}
+			dedupKey := ref + "|" + licVal
+			if seenLicenses[dedupKey] {
+				continue
+			}
+			seenLicenses[dedupKey] = true
+			findings = append(findings, types.SecurityFinding{
+				ID:          fmt.Sprintf("sbom-license-%s-%s", comp.Name, licVal),
+				Category:    types.CategoryLicense,
+				Tool:        "sbom-license",
+				Severity:    types.SeverityInfo,
+				Title:       fmt.Sprintf("License %s on %s", licVal, label),
+				Description: fmt.Sprintf("SBOM component %s declares license %s", label, licVal),
+				PackageName: comp.Name,
+				License:     licVal,
+			})
+		}
 	}
 
 	edgeSet := make(map[string]types.GraphEdge)
@@ -450,10 +506,246 @@ func ParseCycloneDXSBOMGraph(cdxJSON []byte, osvJSON []byte) (types.DependencyGr
 	return g, findings, nil
 }
 
-func RunSBOMAndOSVScan(ctx context.Context, targetDir string, mode runner.ExecutionMode, execFn runner.CommandExecutor) (types.DependencyGraph, []types.SecurityFinding, error) {
+const maxLockfileReadBytes = 2 * 1024 * 1024 // 2 MiB
+
+func readContainedLockfile(targetDir, relName string) ([]byte, bool) {
+	if strings.TrimSpace(targetDir) == "" {
+		return nil, false
+	}
+	absRoot, err := filepath.Abs(targetDir)
+	if err != nil {
+		return nil, false
+	}
+	rootReal, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, false
+	}
+	candidate := filepath.Join(rootReal, relName)
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return nil, false
+	}
+	rel, err := filepath.Rel(rootReal, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxLockfileReadBytes))
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+func makeLicenseEntries(rawLicense string) []cycloneDXLicenseEntry {
+	lic := strings.TrimSpace(rawLicense)
+	if lic == "" {
+		return nil
+	}
+	if strings.ContainsAny(lic, " ()") {
+		return []cycloneDXLicenseEntry{{Expression: lic}}
+	}
+	return []cycloneDXLicenseEntry{{License: &cycloneDXLicenseObject{ID: lic}}}
+}
+
+var mixLockHexRe = regexp.MustCompile(`^\s*"([^"]+)":\s*\{:hex,\s*:[a-zA-Z0-9_]+,\s*"([^"]+)"`)
+
+// SynthesizeCycloneDXFromLockfiles builds a pure-Go CycloneDX 1.5 JSON SBOM by parsing
+// go.sum, package-lock.json, pnpm-lock.yaml, uv.lock, and mix.lock from targetDir.
+func SynthesizeCycloneDXFromLockfiles(targetDir string) ([]byte, error) {
+	compByRef := make(map[string]cycloneDXComponent)
+	addComponent := func(purlType, name, version, license string) {
+		name = strings.TrimSpace(name)
+		version = strings.TrimSpace(version)
+		if name == "" {
+			return
+		}
+		purl := fmt.Sprintf("pkg:%s/%s", purlType, name)
+		if version != "" {
+			purl = fmt.Sprintf("%s@%s", purl, version)
+		}
+		existing, exists := compByRef[purl]
+		if !exists {
+			compByRef[purl] = cycloneDXComponent{
+				Type:     "library",
+				BomRef:   purl,
+				Name:     name,
+				Version:  version,
+				Purl:     purl,
+				Licenses: makeLicenseEntries(license),
+			}
+			return
+		}
+		if len(existing.Licenses) == 0 && strings.TrimSpace(license) != "" {
+			existing.Licenses = makeLicenseEntries(license)
+			compByRef[purl] = existing
+		}
+	}
+
+	// 1. go.sum
+	if data, ok := readContainedLockfile(targetDir, "go.sum"); ok {
+		sc := bufio.NewScanner(strings.NewReader(string(data)))
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 2 {
+				continue
+			}
+			mod := fields[0]
+			ver := strings.TrimSuffix(fields[1], "/go.mod")
+			addComponent("golang", mod, ver, "")
+		}
+	}
+
+	// 2. package-lock.json (v2/v3 packages + v1 dependencies fallback)
+	if data, ok := readContainedLockfile(targetDir, "package-lock.json"); ok {
+		var pkgLock struct {
+			Packages map[string]struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+				License any    `json:"license"`
+			} `json:"packages"`
+			Dependencies map[string]struct {
+				Version string `json:"version"`
+			} `json:"dependencies"`
+		}
+		if err := json.Unmarshal(data, &pkgLock); err == nil {
+			if len(pkgLock.Packages) > 0 {
+				for path, pkg := range pkgLock.Packages {
+					if path == "" {
+						continue
+					}
+					name := pkg.Name
+					if name == "" {
+						if idx := strings.LastIndex(path, "node_modules/"); idx >= 0 {
+							name = path[idx+len("node_modules/"):]
+						}
+					}
+					if name == "" {
+						continue
+					}
+					licStr := ""
+					if s, ok := pkg.License.(string); ok {
+						licStr = s
+					}
+					addComponent("npm", name, pkg.Version, licStr)
+				}
+			} else {
+				for name, dep := range pkgLock.Dependencies {
+					addComponent("npm", name, dep.Version, "")
+				}
+			}
+		}
+	}
+
+	// 3. pnpm-lock.yaml
+	if data, ok := readContainedLockfile(targetDir, "pnpm-lock.yaml"); ok {
+		sc := bufio.NewScanner(strings.NewReader(string(data)))
+		buf := make([]byte, 0, 64*1024)
+		sc.Buffer(buf, maxLockfileReadBytes)
+		inPackages := false
+		for sc.Scan() {
+			line := sc.Text()
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			indent := len(line) - len(strings.TrimLeft(line, " "))
+			if indent == 0 {
+				inPackages = strings.HasPrefix(trimmed, "packages:")
+				continue
+			}
+			if inPackages && indent == 2 && strings.HasSuffix(trimmed, ":") {
+				name, ver := parsePnpmPackageKey(strings.TrimSuffix(trimmed, ":"))
+				if name != "" {
+					addComponent("npm", name, ver, "")
+				}
+			}
+		}
+	}
+
+	// 4. uv.lock (TOML [[package]] blocks)
+	if data, ok := readContainedLockfile(targetDir, "uv.lock"); ok {
+		sc := bufio.NewScanner(strings.NewReader(string(data)))
+		inPkg := false
+		curName, curVer := "", ""
+		flush := func() {
+			if inPkg && curName != "" {
+				addComponent("pypi", curName, curVer, "")
+			}
+			curName, curVer = "", ""
+		}
+		for sc.Scan() {
+			trimmed := strings.TrimSpace(sc.Text())
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if trimmed == "[[package]]" {
+				flush()
+				inPkg = true
+				continue
+			}
+			if strings.HasPrefix(trimmed, "[") {
+				flush()
+				inPkg = false
+				continue
+			}
+			if !inPkg {
+				continue
+			}
+			if k, v, ok := strings.Cut(trimmed, "="); ok {
+				key := strings.TrimSpace(k)
+				val := unquoteYAMLKey(v)
+				switch key {
+				case "name":
+					curName = val
+				case "version":
+					curVer = val
+				}
+			}
+		}
+		flush()
+	}
+
+	// 5. mix.lock
+	if data, ok := readContainedLockfile(targetDir, "mix.lock"); ok {
+		sc := bufio.NewScanner(strings.NewReader(string(data)))
+		for sc.Scan() {
+			if m := mixLockHexRe.FindStringSubmatch(sc.Text()); len(m) == 3 {
+				addComponent("hex", m[1], m[2], "")
+			}
+		}
+	}
+
+	components := make([]cycloneDXComponent, 0, len(compByRef))
+	for _, c := range compByRef {
+		components = append(components, c)
+	}
+	sort.Slice(components, func(i, j int) bool {
+		return components[i].BomRef < components[j].BomRef
+	})
+
+	doc := cycloneDXDoc{
+		BOMFormat:    "CycloneDX",
+		SpecVersion:  "1.5",
+		Version:      1,
+		Components:   components,
+		Dependencies: []cycloneDXDependency{},
+	}
+	return json.MarshalIndent(doc, "", "  ")
+}
+
+func RunSBOMAndOSVScanWithSBOM(ctx context.Context, targetDir string, mode runner.ExecutionMode, execFn runner.CommandExecutor) (types.DependencyGraph, []types.SecurityFinding, []byte, error) {
 	parentDir, outDir, err := runner.CreateIsolatedWorkDir("sbom-conformance-")
 	if err != nil {
-		return types.DependencyGraph{}, nil, err
+		return types.DependencyGraph{}, nil, nil, err
 	}
 	defer os.RemoveAll(parentDir)
 
@@ -465,7 +757,8 @@ func RunSBOMAndOSVScan(ctx context.Context, targetDir string, mode runner.Execut
 		scanTarget = "/workspace"
 	}
 
-	_, err = runner.RunTool(ctx, runner.ToolInvocationOptions{
+	var cdxBytes []byte
+	_, cdxErr := runner.RunTool(ctx, runner.ToolInvocationOptions{
 		Tool:             runner.ToolCdxgen,
 		Args:             []string{"-r", "-o", sbomArgPath, scanTarget},
 		TargetDir:        targetDir,
@@ -473,30 +766,40 @@ func RunSBOMAndOSVScan(ctx context.Context, targetDir string, mode runner.Execut
 		Mode:             mode,
 		AllowedExitCodes: []int{0, 1},
 	}, execFn)
-	if err != nil {
-		return types.DependencyGraph{}, nil, fmt.Errorf("cdxgen execution failed: %w", err)
+	if cdxErr == nil {
+		cdxBytes, _ = os.ReadFile(sbomHostPath)
 	}
-
-	cdxBytes, _ := os.ReadFile(sbomHostPath)
+	if cdxErr != nil || len(strings.TrimSpace(string(cdxBytes))) == 0 {
+		synthBytes, synthErr := SynthesizeCycloneDXFromLockfiles(targetDir)
+		if synthErr != nil {
+			return types.DependencyGraph{}, nil, nil, fmt.Errorf("cdxgen fallback lockfile synthesis failed: %w", synthErr)
+		}
+		cdxBytes = synthBytes
+	}
 
 	osvTarget := targetDir
 	if runner.ResolveEffectiveMode(mode, runner.ToolOSVScanner) == runner.ModeDocker {
 		osvTarget = "/workspace"
 	}
-	osvRes, err := runner.RunTool(ctx, runner.ToolInvocationOptions{
+	var osvBytes []byte
+	osvRes, osvErr := runner.RunTool(ctx, runner.ToolInvocationOptions{
 		Tool:             runner.ToolOSVScanner,
 		Args:             []string{"scan", "--format", "json", "-r", osvTarget},
 		TargetDir:        targetDir,
 		Mode:             mode,
 		AllowedExitCodes: []int{0, 1},
 	}, execFn)
-	if err != nil {
-		return types.DependencyGraph{}, nil, fmt.Errorf("osv-scanner execution failed: %w", err)
+	if osvErr != nil {
+		if !errors.Is(osvErr, exec.ErrNotFound) {
+			return types.DependencyGraph{}, nil, cdxBytes, fmt.Errorf("osv-scanner execution failed: %w", osvErr)
+		}
+	} else {
+		osvBytes = []byte(osvRes.Stdout)
 	}
 
-	g, findings, err := ParseCycloneDXSBOMGraph(cdxBytes, []byte(osvRes.Stdout))
+	g, findings, err := ParseCycloneDXSBOMGraph(cdxBytes, osvBytes)
 	if err != nil {
-		return g, findings, err
+		return g, findings, cdxBytes, err
 	}
 
 	peerDeps := LoadNPMPeerDependencies(targetDir)
@@ -504,7 +807,124 @@ func RunSBOMAndOSVScan(ctx context.Context, targetDir string, mode runner.Execut
 		g = FilterPeerDependencyEdges(g, peerDeps)
 	}
 
-	return g, findings, nil
+	return g, findings, cdxBytes, nil
+}
+
+func RunSBOMAndOSVScan(ctx context.Context, targetDir string, mode runner.ExecutionMode, execFn runner.CommandExecutor) (types.DependencyGraph, []types.SecurityFinding, error) {
+	g, findings, _, err := RunSBOMAndOSVScanWithSBOM(ctx, targetDir, mode, execFn)
+	return g, findings, err
+}
+
+func isDedupSCATool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "trivy", "osv-scanner", "govulncheck":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizePackageName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "pkg:") {
+		if slash := strings.Index(s, "/"); slash >= 0 {
+			s = s[slash+1:]
+		}
+	}
+	if at := strings.LastIndex(s, "@"); at > 0 {
+		s = s[:at]
+	}
+	return strings.TrimSpace(s)
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// DeduplicateFindings merges duplicate (CVE, normalizedPackageName) SCA findings across
+// trivy, osv-scanner, and govulncheck, preserving max Severity, Reachable==true if any
+// is true, KEV==true if any is true, max EPSS, and combined CodeFlows.
+func DeduplicateFindings(findings []types.SecurityFinding) []types.SecurityFinding {
+	out := make([]types.SecurityFinding, 0, len(findings))
+	indexByKey := make(map[string]int)
+
+	for _, f := range findings {
+		cve := strings.ToUpper(strings.TrimSpace(f.CVE))
+		pkg := normalizePackageName(f.PackageName)
+		if f.Category != types.CategorySCA || !isDedupSCATool(f.Tool) || cve == "" || pkg == "" {
+			copied := f
+			copied.Reachable = cloneBoolPtr(f.Reachable)
+			out = append(out, copied)
+			continue
+		}
+
+		key := cve + "|" + pkg
+		idx, exists := indexByKey[key]
+		if !exists {
+			copied := f
+			copied.Reachable = cloneBoolPtr(f.Reachable)
+			if len(f.CodeFlows) > 0 {
+				copied.CodeFlows = append([][]types.CodeFlowStep(nil), f.CodeFlows...)
+			}
+			if len(f.Compliance) > 0 {
+				copied.Compliance = append([]string(nil), f.Compliance...)
+			}
+			indexByKey[key] = len(out)
+			out = append(out, copied)
+			continue
+		}
+
+		dst := &out[idx]
+		if severityRank(f.Severity) > severityRank(dst.Severity) {
+			dst.Severity = f.Severity
+		}
+		if f.Reachable != nil {
+			if *f.Reachable {
+				t := true
+				dst.Reachable = &t
+			} else if dst.Reachable == nil {
+				fl := false
+				dst.Reachable = &fl
+			}
+		}
+		if f.KEV {
+			dst.KEV = true
+		}
+		if f.EPSS > dst.EPSS {
+			dst.EPSS = f.EPSS
+		}
+		if len(f.CodeFlows) > 0 {
+			dst.CodeFlows = append(dst.CodeFlows, f.CodeFlows...)
+		}
+		if dst.Title == "" && f.Title != "" {
+			dst.Title = f.Title
+		}
+		if dst.Description == "" && f.Description != "" {
+			dst.Description = f.Description
+		}
+		if dst.FilePath == "" && f.FilePath != "" {
+			dst.FilePath = f.FilePath
+		}
+		if dst.CWE == "" && f.CWE != "" {
+			dst.CWE = f.CWE
+		}
+		if dst.OWASP == "" && f.OWASP != "" {
+			dst.OWASP = f.OWASP
+		}
+		for _, c := range f.Compliance {
+			if !slices.Contains(dst.Compliance, c) {
+				dst.Compliance = append(dst.Compliance, c)
+			}
+		}
+	}
+	return out
 }
 
 var epssBaseURL = "https://api.first.org/data/v1/epss"
@@ -715,10 +1135,10 @@ func LoadNPMPeerDependencies(targetDir string) map[string]map[string]bool {
 		}
 	}
 
-	if data, err := os.ReadFile(filepath.Join(targetDir, "pnpm-lock.yaml")); err == nil {
+	if data, ok := readContainedLockfile(targetDir, "pnpm-lock.yaml"); ok {
 		merge(ParsePnpmLockPeerDependencies(data))
 	}
-	if data, err := os.ReadFile(filepath.Join(targetDir, "package-lock.json")); err == nil {
+	if data, ok := readContainedLockfile(targetDir, "package-lock.json"); ok {
 		merge(ParsePackageLockPeerDependencies(data))
 	}
 	return merged
@@ -744,4 +1164,3 @@ func FilterPeerDependencyEdges(g types.DependencyGraph, peerDeps map[string]map[
 	g.Edges = filtered
 	return g
 }
-
