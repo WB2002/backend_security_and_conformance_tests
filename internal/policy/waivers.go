@@ -112,3 +112,38 @@ func ApplySecurityWaivers(card types.ConformanceScorecard, wf types.WaiverFile, 
 
 	return filtered, violations
 }
+
+// CheckExpiringWaivers emits non-fatal warning strings for valid waivers expiring within warnDays.
+func CheckExpiringWaivers(wf types.WaiverFile, now time.Time, warnDays int) []string {
+	if warnDays <= 0 {
+		return nil
+	}
+	window := time.Duration(warnDays) * 24 * time.Hour
+	var warnings []string
+	for idx, w := range wf.Waivers {
+		label := strings.TrimSpace(w.FindingID)
+		if label == "" {
+			label = strings.TrimSpace(w.RuleOrCVE)
+		}
+		if label == "" {
+			label = fmt.Sprintf("#%d", idx+1)
+		}
+		if strings.TrimSpace(w.FindingID) == "" && strings.TrimSpace(w.RuleOrCVE) == "" {
+			continue
+		}
+		if strings.TrimSpace(w.Justification) == "" || strings.TrimSpace(w.ApprovedBy) == "" {
+			continue
+		}
+		expRaw := strings.TrimSpace(w.ExpiresAt)
+		expTime, err := time.Parse(time.RFC3339, expRaw)
+		if err != nil || !expTime.After(now) {
+			continue
+		}
+		remaining := expTime.Sub(now)
+		if remaining <= window {
+			daysLeft := int(remaining.Hours() / 24)
+			warnings = append(warnings, fmt.Sprintf("waiver %q expires in %d day(s) (at %s)", label, daysLeft, expRaw))
+		}
+	}
+	return warnings
+}

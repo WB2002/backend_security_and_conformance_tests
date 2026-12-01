@@ -264,3 +264,62 @@ func TestWriteReportBundleWithArtifacts(t *testing.T) {
 		t.Fatalf("expected empty optional paths for WriteReportBundle, got %+v", emptyPaths)
 	}
 }
+
+func TestReportSARIFCompliancePropertiesAndDashboardPostureMatrix(t *testing.T) {
+	card := types.ConformanceScorecard{
+		TargetName: "orders-api",
+		Language:   types.LangGo,
+		Findings: []types.SecurityFinding{
+			{
+				ID:         "sast-sqli-1",
+				Category:   types.CategorySAST,
+				Tool:       "semgrep",
+				Severity:   types.SeverityHigh,
+				Title:      "SQL Injection",
+				FilePath:   "internal/db/orders.go",
+				Line:       42,
+				CWE:        "CWE-89",
+				OWASP:      "A03:2021",
+				Compliance: []string{"OWASP-DevSecOps:DSO-02", "OWASP-Top10-2021:A03:2021"},
+			},
+		},
+		Compliance: &types.ComplianceSummary{
+			OverallPassed: false,
+			Controls: []types.ControlStatus{
+				{Framework: "OWASP-DevSecOps", ControlID: "DSO-01", Title: "Secret Scanning", Status: "pass", FindingCount: 0},
+				{Framework: "OWASP-DevSecOps", ControlID: "DSO-02", Title: "SAST", Status: "fail", FindingCount: 1},
+				{Framework: "OWASP-DevSecOps", ControlID: "DSO-06", Title: "DAST", Status: "not-evaluated", FindingCount: 0},
+			},
+		},
+	}
+
+	sarifBytes, err := report.GenerateSARIFReport(card)
+	if err != nil {
+		t.Fatalf("GenerateSARIFReport failed: %v", err)
+	}
+	sarifStr := string(sarifBytes)
+	for _, want := range []string{`"properties"`, `"cwe": "CWE-89"`, `"owasp": "A03:2021"`, `"compliance"`, `"OWASP-DevSecOps:DSO-02"`} {
+		if !strings.Contains(sarifStr, want) {
+			t.Fatalf("expected SARIF output to contain %s, got:\n%s", want, sarifStr)
+		}
+	}
+
+	polRes := types.PolicyEvaluationResult{
+		Passed:     false,
+		Violations: []string{"high findings (1) exceed maximum allowed (0)"},
+		Warnings:   []string{"waiver \"w-1\" expires in 5 days"},
+	}
+	htmlStr := report.GenerateHTMLDashboard(card, polRes)
+	for _, want := range []string{
+		"Compliance &amp; OWASP Posture Matrix",
+		"OWASP-DevSecOps",
+		"DSO-02",
+		"not-evaluated",
+		"Policy Warnings",
+		"waiver &#34;w-1&#34; expires in 5 days",
+	} {
+		if !strings.Contains(htmlStr, want) {
+			t.Fatalf("expected dashboard HTML to contain %q", want)
+		}
+	}
+}

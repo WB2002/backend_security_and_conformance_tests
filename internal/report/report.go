@@ -198,6 +198,19 @@ func GenerateSARIFReport(card types.ConformanceScorecard) ([]byte, error) {
 		if len(f.CodeFlows) > 0 {
 			resObj["codeFlows"] = buildSARIFCodeFlows(f.CodeFlows, loc)
 		}
+		props := map[string]any{}
+		if f.CWE != "" {
+			props["cwe"] = f.CWE
+		}
+		if f.OWASP != "" {
+			props["owasp"] = f.OWASP
+		}
+		if len(f.Compliance) > 0 {
+			props["compliance"] = f.Compliance
+		}
+		if len(props) > 0 {
+			resObj["properties"] = props
+		}
 		results = append(results, resObj)
 	}
 
@@ -318,6 +331,7 @@ func GenerateHTMLDashboard(card types.ConformanceScorecard, policyRes types.Poli
   .badge { padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 12px; }
   .pass { background: #166534; color: #dcfce7; }
   .fail { background: #991b1b; color: #fee2e2; }
+  .warn { background: #854d0e; color: #fef9c3; }
   .toxic { background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; }
   #cy { width: 100%; height: 420px; background: #1e293b; border-radius: 8px; margin-bottom: 24px; border: 1px solid #334155; }
   table { width: 100%; border-collapse: collapse; margin-bottom: 24px; background: #1e293b; border-radius: 8px; overflow: hidden; }
@@ -340,6 +354,36 @@ func GenerateHTMLDashboard(card types.ConformanceScorecard, policyRes types.Poli
 			b.WriteString("<li>" + html.EscapeString(v) + "</li>\n")
 		}
 		b.WriteString("</ul>\n")
+	}
+
+	if len(policyRes.Warnings) > 0 {
+		b.WriteString("<h2>Policy Warnings</h2><ul>\n")
+		for _, w := range policyRes.Warnings {
+			b.WriteString("<li>" + html.EscapeString(w) + "</li>\n")
+		}
+		b.WriteString("</ul>\n")
+	}
+
+	if card.Compliance != nil && len(card.Compliance.Controls) > 0 {
+		b.WriteString("<h2>Compliance &amp; OWASP Posture Matrix</h2>\n")
+		b.WriteString("<table><thead><tr><th>Framework</th><th>Control ID</th><th>Title</th><th>Status</th><th>Findings</th></tr></thead><tbody>\n")
+		for _, ctrl := range card.Compliance.Controls {
+			ctrlBadge := `<span class="badge">` + html.EscapeString(ctrl.Status) + `</span>`
+			switch ctrl.Status {
+			case "pass":
+				ctrlBadge = `<span class="badge pass">pass</span>`
+			case "fail":
+				ctrlBadge = `<span class="badge fail">fail</span>`
+			}
+			b.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>\n",
+				html.EscapeString(ctrl.Framework),
+				html.EscapeString(ctrl.ControlID),
+				html.EscapeString(ctrl.Title),
+				ctrlBadge,
+				ctrl.FindingCount,
+			))
+		}
+		b.WriteString("</tbody></table>\n")
 	}
 
 	b.WriteString("<h2>Interactive Cytoscape Dependency &amp; Vulnerability Graph</h2>\n")

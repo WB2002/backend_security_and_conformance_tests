@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/types"
 )
@@ -13,9 +14,11 @@ func StrictSecurityPolicy() types.SecurityPolicy {
 		FailOnLayerViolation:          true,
 		FailOnUnprotectedRoute:        true,
 		FailOnShadowRoute:             true,
+		FailOnGhostRoute:              true,
 		MaxCriticalFindings:           0,
 		MaxHighFindings:               0,
 		MaxMalwareFindings:            0,
+		MaxMediumIaCFindings:          5,
 		MaxPenTestFailures:            0,
 		RequireLoadTestPass:           true,
 		RequireMemoryOnSoak:           true,
@@ -25,11 +28,16 @@ func StrictSecurityPolicy() types.SecurityPolicy {
 		MaxFDGrowth:                   32,
 		MaxGoroutineGrowth:            32,
 		MaxEgressViolations:           0,
+		DeniedLicenses:                []string{"AGPL-3.0", "AGPL-3.0-only", "AGPL-3.0-or-later", "SSPL-1.0"},
+		AllowUnreachableHighSCA:       false,
+		RequireProvenanceIfSigned:     true,
+		WaiverExpiryWarningDays:       14,
 	}
 }
 
 func EvaluateSecurityPolicy(scorecard types.ConformanceScorecard, policy types.SecurityPolicy) types.PolicyEvaluationResult {
 	var violations []string
+	var warnings []string
 
 	if policy.FailOnAnySourceCycle && len(scorecard.SourceGraph.Cycles) > 0 {
 		violations = append(violations, fmt.Sprintf("detected %d source module dependency cycle(s)", len(scorecard.SourceGraph.Cycles)))
@@ -43,13 +51,15 @@ func EvaluateSecurityPolicy(scorecard types.ConformanceScorecard, policy types.S
 		violations = append(violations, fmt.Sprintf("detected %d architecture layer boundary violation(s)", len(scorecard.SourceGraph.LayerViolations)))
 	}
 
-	var unprotectedRoutes, shadowRoutes int
+	var unprotectedRoutes, shadowRoutes, ghostRoutes int
 	for _, rf := range scorecard.SourceGraph.RouteFindings {
 		switch rf.Kind {
 		case "unprotected-route":
 			unprotectedRoutes++
 		case "shadow-route":
 			shadowRoutes++
+		case "ghost-route":
+			ghostRoutes++
 		}
 	}
 	if policy.FailOnUnprotectedRoute && unprotectedRoutes > 0 {
@@ -58,16 +68,40 @@ func EvaluateSecurityPolicy(scorecard types.ConformanceScorecard, policy types.S
 	if policy.FailOnShadowRoute && shadowRoutes > 0 {
 		violations = append(violations, fmt.Sprintf("detected %d undocumented shadow route(s)", shadowRoutes))
 	}
+	if policy.FailOnGhostRoute && ghostRoutes > 0 {
+		violations = append(violations, fmt.Sprintf("detected %d ghost route(s) documented in OpenAPI but missing from source", ghostRoutes))
+	}
 
-	var criticalCount, highCount, malwareCount int
+	deniedLicSet := make(map[string]bool, len(policy.DeniedLicenses))
+	for _, lic := range policy.DeniedLicenses {
+		if norm := strings.ToLower(strings.TrimSpace(lic)); norm != "" {
+			deniedLicSet[norm] = true
+		}
+	}
+
+	var criticalCount, highCount, malwareCount, mediumIaCCount int
 	for _, f := range scorecard.Findings {
 		if f.Category == types.CategoryMalware {
 			malwareCount++
+		}
+		if f.Category == types.CategoryIaC && f.Severity == types.SeverityMedium {
+			mediumIaCCount++
+		}
+		if lic := strings.TrimSpace(f.License); lic != "" && deniedLicSet[strings.ToLower(lic)] {
+			subject := f.PackageName
+			if subject == "" {
+				subject = f.ID
+			}
+			violations = append(violations, fmt.Sprintf("denied license %q detected in %s (%s)", lic, subject, f.ID))
 		}
 		switch f.Severity {
 		case types.SeverityCritical:
 			criticalCount++
 		case types.SeverityHigh:
+			// AllowUnreachableHighSCA exempts unreachable High SCA findings UNLESS KEV==true.
+			if policy.AllowUnreachableHighSCA && f.Category == types.CategorySCA && f.Reachable != nil && !*f.Reachable && !f.KEV {
+				continue
+			}
 			highCount++
 		}
 	}
@@ -80,6 +114,9 @@ func EvaluateSecurityPolicy(scorecard types.ConformanceScorecard, policy types.S
 	}
 	if highCount > policy.MaxHighFindings {
 		violations = append(violations, fmt.Sprintf("high findings (%d) exceed maximum allowed (%d)", highCount, policy.MaxHighFindings))
+	}
+	if policy.MaxMediumIaCFindings >= 0 && mediumIaCCount > policy.MaxMediumIaCFindings {
+		violations = append(violations, fmt.Sprintf("medium IaC findings (%d) exceed maximum allowed (%d)", mediumIaCCount, policy.MaxMediumIaCFindings))
 	}
 
 	var penTestFailures int
@@ -125,8 +162,17 @@ func EvaluateSecurityPolicy(scorecard types.ConformanceScorecard, policy types.S
 		violations = append(violations, fmt.Sprintf("unexpected runtime egress connections (%d) exceed maximum allowed (%d)", len(scorecard.EgressViolations), policy.MaxEgressViolations))
 	}
 
+	if policy.RequireProvenanceIfSigned && scorecard.Provenance != nil && scorecard.Provenance.Signed && !scorecard.Provenance.Verified {
+		violations = append(violations, "signed provenance attestation failed cryptographic verification")
+	}
+
+	pacDenies, pacWarnings := EvaluatePaCRules(scorecard, policy.Rules)
+	violations = append(violations, pacDenies...)
+	warnings = append(warnings, pacWarnings...)
+
 	return types.PolicyEvaluationResult{
 		Passed:     len(violations) == 0,
 		Violations: violations,
+		Warnings:   warnings,
 	}
 }

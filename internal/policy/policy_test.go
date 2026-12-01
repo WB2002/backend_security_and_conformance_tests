@@ -1,6 +1,7 @@
 package policy_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/manifest"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/policy"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/runner"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/types"
 )
 
@@ -451,5 +453,156 @@ func TestManifestExtendedCapabilitiesAndDefaults(t *testing.T) {
 	}
 	if m.Architecture == nil || len(m.Architecture.Layers) != 2 || len(m.Architecture.ForbiddenFlows) != 1 || !m.Architecture.RequireAuthOnNonPublic {
 		t.Fatalf("unexpected architecture rules: %+v", m.Architecture)
+	}
+}
+
+func TestEvaluateSecurityPolicy_PaCLicensesReachabilityAndKEV(t *testing.T) {
+	pol := policy.StrictSecurityPolicy()
+	pol.AllowUnreachableHighSCA = true
+	pol.Rules = []types.PolicyRule{
+		{ID: "pac-high-epss", Category: types.CategorySCA, MinEPSS: 0.50, Action: "deny"},
+		{ID: "pac-iac-warn", Category: types.CategoryIaC, Severity: types.SeverityMedium, Action: "warn"},
+	}
+	unreach := false
+
+	// Review Focus #4a: Unreachable High SCA without KEV passes when AllowUnreachableHighSCA=true.
+	passCard := types.ConformanceScorecard{
+		Findings: []types.SecurityFinding{
+			{ID: "sca-1", Category: types.CategorySCA, Severity: types.SeverityHigh, Reachable: &unreach, KEV: false, EPSS: 0.05},
+			{ID: "iac-1", Category: types.CategoryIaC, Severity: types.SeverityMedium},
+		},
+	}
+	res := policy.EvaluateSecurityPolicy(passCard, pol)
+	if !res.Passed || len(res.Warnings) != 1 {
+		t.Fatalf("expected pass with 1 PaC warning, got passed=%v violations=%v warnings=%v", res.Passed, res.Violations, res.Warnings)
+	}
+
+	// Review Focus #4b: Unreachable High SCA WITH KEV=true, denied AGPL license, and EPSS >= 0.50 MUST fail.
+	failCard := types.ConformanceScorecard{
+		Findings: []types.SecurityFinding{
+			{ID: "sca-kev", Category: types.CategorySCA, Severity: types.SeverityHigh, Reachable: &unreach, KEV: true, EPSS: 0.75},
+			{ID: "lic-agpl", Category: types.CategoryLicense, Severity: types.SeverityInfo, License: "AGPL-3.0-only", PackageName: "bad-dep"},
+		},
+	}
+	resFail := policy.EvaluateSecurityPolicy(failCard, pol)
+	if resFail.Passed || len(resFail.Violations) < 3 {
+		t.Fatalf("expected KEV, license, and PaC EPSS violations, got %+v", resFail)
+	}
+
+	// Unreachable Critical SCA must STILL fail closed even when AllowUnreachableHighSCA=true.
+	critCard := types.ConformanceScorecard{
+		Findings: []types.SecurityFinding{
+			{ID: "sca-crit", Category: types.CategorySCA, Severity: types.SeverityCritical, Reachable: &unreach, KEV: false, EPSS: 0.01},
+		},
+	}
+	resCrit := policy.EvaluateSecurityPolicy(critCard, pol)
+	if resCrit.Passed {
+		t.Fatalf("expected unreachable Critical SCA to fail closed, got %+v", resCrit)
+	}
+}
+
+func TestEvaluateSecurityPolicy_MediumIaCGhostRouteAndProvenance(t *testing.T) {
+	pol := policy.StrictSecurityPolicy()
+	pol.MaxMediumIaCFindings = 1
+	card := types.ConformanceScorecard{
+		Findings: []types.SecurityFinding{
+			{ID: "iac-1", Category: types.CategoryIaC, Severity: types.SeverityMedium},
+			{ID: "iac-2", Category: types.CategoryIaC, Severity: types.SeverityMedium},
+		},
+		SourceGraph: types.DependencyGraph{
+			RouteFindings: []types.RouteGuardFinding{
+				{ID: "ghost-1", Kind: "ghost-route", Method: "GET", Path: "/legacy/export", Severity: types.SeverityMedium},
+			},
+		},
+		Provenance: &types.ProvenanceSummary{
+			Signed:   true,
+			Verified: false,
+		},
+	}
+	res := policy.EvaluateSecurityPolicy(card, pol)
+	if res.Passed {
+		t.Fatalf("expected policy failure for medium IaC, ghost route, and unverified signed provenance")
+	}
+	for _, want := range []string{"medium IaC", "ghost route", "provenance"} {
+		if !slices.ContainsFunc(res.Violations, func(v string) bool { return strings.Contains(strings.ToLower(v), strings.ToLower(want)) }) {
+			t.Errorf("expected violation containing %q in %v", want, res.Violations)
+		}
+	}
+}
+
+func TestEvaluatePaCRules_AllPredicates(t *testing.T) {
+	reach := true
+	unreach := false
+	card := types.ConformanceScorecard{
+		Findings: []types.SecurityFinding{
+			{ID: "f-1", Category: types.CategorySAST, Severity: types.SeverityHigh, CWE: "CWE-89", OWASP: "A03:2021"},
+			{ID: "f-2", Category: types.CategorySCA, Severity: types.SeverityHigh, Reachable: &reach, KEV: true, EPSS: 0.90},
+			{ID: "f-3", Category: types.CategorySCA, Severity: types.SeverityHigh, Reachable: &unreach, KEV: false, EPSS: 0.10},
+			{ID: "f-4", Category: types.CategoryLicense, Severity: types.SeverityInfo, License: "SSPL-1.0"},
+		},
+	}
+	rules := []types.PolicyRule{
+		{ID: "r-cwe", CWE: "CWE-89", OWASP: "A03:2021", Action: "deny"},
+		{ID: "r-reach-kev", Category: types.CategorySCA, ReachableOnly: true, KEVOnly: true, Action: "deny"},
+		{ID: "r-lic-warn", License: "SSPL-1.0", Action: "warn"},
+	}
+	denies, warnings := policy.EvaluatePaCRules(card, rules)
+	if len(denies) != 2 || len(warnings) != 1 {
+		t.Fatalf("expected 2 denies and 1 warning, got denies=%v warnings=%v", denies, warnings)
+	}
+}
+
+func TestCheckExpiringWaivers(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	wf := types.WaiverFile{
+		Waivers: []types.SecurityWaiver{
+			{FindingID: "soon-1", Justification: "Short term", ApprovedBy: "sec", ExpiresAt: "2026-12-08T00:00:00Z"},
+			{FindingID: "far-1", Justification: "Long term", ApprovedBy: "sec", ExpiresAt: "2027-03-01T00:00:00Z"},
+			{FindingID: "expired-1", Justification: "Old", ApprovedBy: "sec", ExpiresAt: "2026-11-01T00:00:00Z"},
+		},
+	}
+	warns := policy.CheckExpiringWaivers(wf, now, 14)
+	if len(warns) != 1 || !strings.Contains(warns[0], "soon-1") {
+		t.Fatalf("expected 1 expiring waiver warning for soon-1, got %v", warns)
+	}
+}
+
+func TestRunOptionalRegoPolicies(t *testing.T) {
+	// No policy/*.rego -> no-op.
+	emptyDir := t.TempDir()
+	denies, warns, err := policy.RunOptionalRegoPolicies(context.Background(), emptyDir, filepath.Join(emptyDir, "scorecard.json"), runner.ModeLocal, nil)
+	if err != nil || len(denies) != 0 || len(warns) != 0 {
+		t.Fatalf("expected no-op when no rego files exist, got denies=%v warns=%v err=%v", denies, warns, err)
+	}
+
+	// With policy/custom.rego and mocked conftest JSON output.
+	repoDir := t.TempDir()
+	polDir := filepath.Join(repoDir, "policy")
+	if err := os.MkdirAll(polDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(polDir, "custom.rego"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scPath := filepath.Join(repoDir, "scorecard.json")
+	if err := os.WriteFile(scPath, []byte(`{"findings":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mockExec := func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		return runner.ToolExecutionResult{
+			ExitCode: 1,
+			Stdout:   `[{"filename":"scorecard.json","warnings":[{"msg":"warn msg"}],"failures":[{"msg":"deny msg"}]}]`,
+		}, nil
+	}
+	denies, warns, err = policy.RunOptionalRegoPolicies(context.Background(), repoDir, scPath, runner.ModeLocal, mockExec)
+	if err != nil {
+		t.Fatalf("RunOptionalRegoPolicies failed: %v", err)
+	}
+	if len(denies) != 1 || !strings.Contains(denies[0], "deny msg") {
+		t.Fatalf("expected 1 rego deny, got %v", denies)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "warn msg") {
+		t.Fatalf("expected 1 rego warning, got %v", warns)
 	}
 }

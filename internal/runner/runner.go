@@ -30,6 +30,7 @@ const (
 	ToolBandit       ToolName = "bandit"
 	ToolSobelow      ToolName = "sobelow"
 	ToolYARA         ToolName = "yara"
+	ToolConftest     ToolName = "conftest"
 )
 
 type ExecutionMode string
@@ -64,6 +65,7 @@ var toolRegistry = map[ToolName]toolSpec{
 	ToolBandit:       {LocalBinary: "bandit", DockerImage: "ghcr.io/pycqa/bandit/bandit@sha256:70c0d5de64db59de9b213348fc2bede3216c55fccb789386efe56440c384b29a", DefaultOffline: true, ReadOnlyRootFS: true},
 	ToolSobelow:      {LocalBinary: "sobelow"},
 	ToolYARA:         {LocalBinary: "yara", DockerImage: "blacktop/yara@sha256:10ec7fc0db0df35eeeb8c37163d07df7823c2d19886443f807a1859f5df5fee8", DefaultOffline: true, ReadOnlyRootFS: true},
+	ToolConftest:     {LocalBinary: "conftest", DockerImage: "openpolicyagent/conftest:v0.56.0", DefaultOffline: true, ReadOnlyRootFS: true},
 }
 
 func PinnedToolImage(tool ToolName) string {
