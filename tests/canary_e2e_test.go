@@ -1021,8 +1021,8 @@ func Verify(tok string) bool {
 		if err != nil {
 			t.Fatalf("pentest suite error: %v", err)
 		}
-		if len(ptResults) != 23 {
-			t.Fatalf("expected 23 pen-test checks, got %d: %+v", len(ptResults), ptResults)
+		if len(ptResults) != 26 {
+			t.Fatalf("expected 26 pen-test checks, got %d: %+v", len(ptResults), ptResults)
 		}
 		expectedSkipped := map[string]bool{
 			"graphql-introspection-batch-depth":   true,

@@ -187,3 +187,72 @@ func TestDiscoverOpenAPIURL(t *testing.T) {
 		t.Fatalf("expected empty string when no spec exists, got %q", got)
 	}
 }
+
+func TestRunDASTSuiteWithOptions_PropagatesCookiesCSRFAndScopedTags(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/openapi.json" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"openapi":"3.0.0","info":{"title":"API","version":"1.0"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	var cmds []runner.ResolvedCommand
+	_, err := dast.RunDASTSuiteWithOptions(context.Background(), dast.DASTOptions{
+		BaseURL:      srv.URL,
+		OpenAPIURL:   "/openapi.json",
+		BearerToken:  "jwt-abc",
+		CookieHeader: "session_id=sid-1; csrf_token=csrf-1",
+		ExtraHeaders: map[string]string{
+			"X-CSRF-Token": "csrf-1",
+		},
+		Mode: runner.ModeLocal,
+	}, func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		cmds = append(cmds, cmd)
+		return runner.ToolExecutionResult{ExitCode: 0, OK: true}, nil
+	})
+	if err != nil {
+		t.Fatalf("RunDASTSuiteWithOptions failed: %v", err)
+	}
+	if len(cmds) != 3 {
+		t.Fatalf("expected 3 commands (nuclei, zap, schemathesis), got %d", len(cmds))
+	}
+
+	nucleiJoined := strings.Join(cmds[0].Args, " ")
+	for _, want := range []string{
+		"-tags cve,misconfig,exposure,token,api,jwt",
+		"Authorization: Bearer jwt-abc",
+		"Cookie: session_id=sid-1; csrf_token=csrf-1",
+		"X-CSRF-Token: csrf-1",
+	} {
+		if !strings.Contains(nucleiJoined, want) {
+			t.Fatalf("expected nuclei args to contain %q, got: %v", want, cmds[0].Args)
+		}
+	}
+
+	zapJoined := strings.Join(cmds[1].Args, " ")
+	for _, want := range []string{
+		"Cookie",
+		"session_id=sid-1; csrf_token=csrf-1",
+		"X-CSRF-Token",
+		"csrf-1",
+	} {
+		if !strings.Contains(zapJoined, want) {
+			t.Fatalf("expected zap args to contain %q, got: %v", want, cmds[1].Args)
+		}
+	}
+
+	schemaJoined := strings.Join(cmds[2].Args, " ")
+	for _, want := range []string{
+		"--stateful=links",
+		"Authorization: Bearer jwt-abc",
+		"Cookie: session_id=sid-1; csrf_token=csrf-1",
+		"X-CSRF-Token: csrf-1",
+	} {
+		if !strings.Contains(schemaJoined, want) {
+			t.Fatalf("expected schemathesis args to contain %q, got: %v", want, cmds[2].Args)
+		}
+	}
+}

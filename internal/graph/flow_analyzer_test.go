@@ -409,3 +409,110 @@ export default router;
 		}
 	}
 }
+
+func TestLintOpenAPISecurityAndGhostRoutes(t *testing.T) {
+	openAPI := []byte(`{
+  "openapi": "3.0.3",
+  "paths": {
+    "/health": {
+      "get": {
+        "responses": { "200": { "description": "ok" } }
+      }
+    },
+    "/orders": {
+      "get": {
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "list",
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "type": "object" } }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": { "name": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": { "201": { "description": "created" } }
+      }
+    },
+    "/legacy/ghost": {
+      "delete": {
+        "responses": { "204": { "description": "deleted" } }
+      }
+    }
+  }
+}`)
+
+	lintFindings := graph.LintOpenAPISecurity(openAPI, []string{"/health"})
+	var hasMissingAuth, hasUnbounded, hasPermissiveAdditional bool
+	for _, f := range lintFindings {
+		if f.Endpoint == "GET /health" {
+			t.Fatalf("public route /health should not trigger missing auth scheme: %+v", f)
+		}
+		switch {
+		case len(f.ID) >= len("openapi-missing-auth-scheme") && f.ID[:len("openapi-missing-auth-scheme")] == "openapi-missing-auth-scheme":
+			hasMissingAuth = true
+		case len(f.ID) >= len("openapi-unbounded-pagination-or-array") && f.ID[:len("openapi-unbounded-pagination-or-array")] == "openapi-unbounded-pagination-or-array":
+			hasUnbounded = true
+		case len(f.ID) >= len("openapi-permissive-additional-properties") && f.ID[:len("openapi-permissive-additional-properties")] == "openapi-permissive-additional-properties":
+			hasPermissiveAdditional = true
+		}
+	}
+	if !hasMissingAuth || !hasUnbounded || !hasPermissiveAdditional {
+		t.Fatalf("expected all 3 OpenAPI lint findings (missingAuth=%v unbounded=%v additionalProps=%v), got %+v",
+			hasMissingAuth, hasUnbounded, hasPermissiveAdditional, lintFindings)
+	}
+
+	// Ghost route check with extracted source routes (including ANY /orders matching GET and POST /orders)
+	files := map[string]string{
+		"internal/http/routes.go": `
+package http
+import "net/http"
+func Register(mux *http.ServeMux) {
+	mux.HandleFunc("/orders", handleOrders)
+	mux.HandleFunc("GET /health", handleHealth)
+}
+`,
+	}
+	g, _ := graph.AnalyzeArchitectureAndRouteFlows("", files, types.DependencyGraph{}, nil, openAPI)
+	var ghostDeleteFound bool
+	for _, rf := range g.RouteFindings {
+		if rf.Kind == "ghost-route" {
+			if rf.Path == "/orders" {
+				t.Fatalf("expected ANY /orders source route to satisfy OpenAPI /orders operations, got ghost-route: %+v", rf)
+			}
+			if rf.Method == "DELETE" && rf.Path == "/legacy/ghost" {
+				ghostDeleteFound = true
+			}
+		}
+	}
+	if !ghostDeleteFound {
+		t.Fatalf("expected ghost-route finding for DELETE /legacy/ghost, got %+v", g.RouteFindings)
+	}
+
+	// Suppress ghost-route findings when 0 source routes were extracted
+	emptyFiles := map[string]string{
+		"README.md": "# no routes here",
+	}
+	gEmpty, _ := graph.AnalyzeArchitectureAndRouteFlows("", emptyFiles, types.DependencyGraph{}, nil, openAPI)
+	for _, rf := range gEmpty.RouteFindings {
+		if rf.Kind == "ghost-route" {
+			t.Fatalf("expected ghost-route findings suppressed when 0 source routes extracted, got %+v", rf)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -180,8 +181,76 @@ type DASTOptions struct {
 	BaseURL        string
 	OpenAPIURL     string
 	BearerToken    string
+	CookieHeader   string
+	ExtraHeaders   map[string]string
 	RequireOpenAPI bool
 	Mode           runner.ExecutionMode
+}
+
+type headerPair struct {
+	Name  string
+	Value string
+}
+
+func collectSessionHeaders(opts DASTOptions) []headerPair {
+	var headers []headerPair
+	if strings.TrimSpace(opts.BearerToken) != "" {
+		headers = append(headers, headerPair{Name: "Authorization", Value: "Bearer " + opts.BearerToken})
+	}
+	if strings.TrimSpace(opts.CookieHeader) != "" {
+		headers = append(headers, headerPair{Name: "Cookie", Value: opts.CookieHeader})
+	}
+	if len(opts.ExtraHeaders) > 0 {
+		keys := make([]string, 0, len(opts.ExtraHeaders))
+		for k := range opts.ExtraHeaders {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := strings.TrimSpace(opts.ExtraHeaders[k])
+			if strings.TrimSpace(k) == "" || v == "" {
+				continue
+			}
+			headers = append(headers, headerPair{Name: strings.TrimSpace(k), Value: v})
+		}
+	}
+	return headers
+}
+
+func buildZAPReplacerConfig(opts DASTOptions) string {
+	var extra []headerPair
+	if strings.TrimSpace(opts.CookieHeader) != "" {
+		extra = append(extra, headerPair{Name: "Cookie", Value: opts.CookieHeader})
+	}
+	if len(opts.ExtraHeaders) > 0 {
+		keys := make([]string, 0, len(opts.ExtraHeaders))
+		for k := range opts.ExtraHeaders {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := strings.TrimSpace(opts.ExtraHeaders[k])
+			if strings.TrimSpace(k) == "" || v == "" {
+				continue
+			}
+			extra = append(extra, headerPair{Name: strings.TrimSpace(k), Value: v})
+		}
+	}
+	if len(extra) == 0 {
+		return ""
+	}
+	var parts []string
+	for idx, h := range extra {
+		parts = append(parts,
+			fmt.Sprintf("-config replacer.full_list(%d).description=auth-header-%d", idx, idx),
+			fmt.Sprintf("-config replacer.full_list(%d).enabled=true", idx),
+			fmt.Sprintf("-config replacer.full_list(%d).matchtype=REQ_HEADER", idx),
+			fmt.Sprintf("-config replacer.full_list(%d).matchstr=%s", idx, h.Name),
+			fmt.Sprintf("-config replacer.full_list(%d).regex=false", idx),
+			fmt.Sprintf("-config replacer.full_list(%d).replacement=%s", idx, h.Value),
+		)
+	}
+	return strings.Join(parts, " ")
 }
 
 var openAPICandidatePaths = []string{
@@ -255,9 +324,11 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 		return targetURLFor(tool, full)
 	}
 
-	nucleiArgs := []string{"-u", targetURLFor(runner.ToolNuclei, opts.BaseURL), "-jsonl", "-silent"}
-	if opts.BearerToken != "" {
-		nucleiArgs = append(nucleiArgs, "-H", "Authorization: Bearer "+opts.BearerToken)
+	sessionHeaders := collectSessionHeaders(opts)
+
+	nucleiArgs := []string{"-u", targetURLFor(runner.ToolNuclei, opts.BaseURL), "-tags", "cve,misconfig,exposure,token,api,jwt", "-jsonl", "-silent"}
+	for _, h := range sessionHeaders {
+		nucleiArgs = append(nucleiArgs, "-H", fmt.Sprintf("%s: %s", h.Name, h.Value))
 	}
 
 	nucleiRes, err := runner.RunTool(ctx, runner.ToolInvocationOptions{
@@ -291,16 +362,26 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 		}
 
 		var zapEnv []string
-		if opts.BearerToken != "" {
+		if strings.TrimSpace(opts.BearerToken) != "" {
 			zapEnv = []string{
 				"ZAP_AUTH_HEADER=Authorization",
 				"ZAP_AUTH_HEADER_VALUE=Bearer " + opts.BearerToken,
 			}
+		} else if strings.TrimSpace(opts.CookieHeader) != "" {
+			zapEnv = []string{
+				"ZAP_AUTH_HEADER=Cookie",
+				"ZAP_AUTH_HEADER_VALUE=" + opts.CookieHeader,
+			}
+		}
+
+		zapArgs := []string{"zap-api-scan.py", "-t", openAPIFor(runner.ToolZAP), "-f", "openapi", "-J", zapReportArg}
+		if replacerCfg := buildZAPReplacerConfig(opts); replacerCfg != "" {
+			zapArgs = append(zapArgs, "-z", replacerCfg)
 		}
 
 		zapRes, zErr := runner.RunTool(ctx, runner.ToolInvocationOptions{
 			Tool:             runner.ToolZAP,
-			Args:             []string{"zap-api-scan.py", "-t", openAPIFor(runner.ToolZAP), "-f", "openapi", "-J", zapReportArg},
+			Args:             zapArgs,
 			WorkDir:          outDir,
 			Mode:             opts.Mode,
 			Env:              zapEnv,
@@ -321,9 +402,9 @@ func RunDASTSuiteWithOptions(ctx context.Context, opts DASTOptions, execFn runne
 			all = append(all, f...)
 		}
 
-		schemaArgs := []string{"run", openAPIFor(runner.ToolSchemathesis), "--checks", "all"}
-		if opts.BearerToken != "" {
-			schemaArgs = append(schemaArgs, "-H", "Authorization: Bearer "+opts.BearerToken)
+		schemaArgs := []string{"run", openAPIFor(runner.ToolSchemathesis), "--checks", "all", "--stateful=links"}
+		for _, h := range sessionHeaders {
+			schemaArgs = append(schemaArgs, "-H", fmt.Sprintf("%s: %s", h.Name, h.Value))
 		}
 
 		schemaRes, sErr := runner.RunTool(ctx, runner.ToolInvocationOptions{

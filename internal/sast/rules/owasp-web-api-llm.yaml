@@ -1,0 +1,136 @@
+rules:
+  - id: conformance.tls.go-insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: "TLS certificate verification disabled via InsecureSkipVerify: true; remove or restrict strictly to isolated local test harnesses."
+    metadata:
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+    pattern: |
+      &tls.Config{..., InsecureSkipVerify: true, ...}
+
+  - id: conformance.tls.js-reject-unauthorized-disabled
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "TLS certificate verification disabled via NODE_TLS_REJECT_UNAUTHORIZED='0' or rejectUnauthorized: false."
+    metadata:
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+    pattern-either:
+      - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+      - pattern: process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0"
+      - pattern: "{..., rejectUnauthorized: false, ...}"
+
+  - id: conformance.tls.python-verify-false
+    languages: [python]
+    severity: ERROR
+    message: "TLS certificate verification disabled via verify=False in outbound HTTP client."
+    metadata:
+      cwe: ["CWE-295: Improper Certificate Validation"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+    pattern-either:
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: httpx.$METHOD(..., verify=False, ...)
+      - pattern: httpx.Client(..., verify=False, ...)
+      - pattern: httpx.AsyncClient(..., verify=False, ...)
+
+  - id: conformance.deserialization.python-unsafe-pickle-yaml
+    languages: [python]
+    severity: ERROR
+    message: "Unsafe deserialization via pickle.loads/pickle.load or yaml.load without SafeLoader enables arbitrary code execution."
+    metadata:
+      cwe: ["CWE-502: Deserialization of Untrusted Data"]
+      owasp: ["A08:2021 - Software and Data Integrity Failures"]
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+
+  - id: conformance.jwt.js-unverified-decode
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "jwt.decode() parses JWT payload without verifying cryptographic signature; use jwt.verify() with an explicit algorithm allowlist."
+    metadata:
+      cwe: ["CWE-347: Improper Verification of Cryptographic Signature"]
+      owasp: ["API2:2023 - Broken Authentication"]
+    pattern: jwt.decode(...)
+
+  - id: conformance.jwt.python-unverified-decode
+    languages: [python]
+    severity: ERROR
+    message: "JWT decoded with signature verification disabled; verify signature and enforce an explicit algorithms list."
+    metadata:
+      cwe: ["CWE-347: Improper Verification of Cryptographic Signature"]
+      owasp: ["API2:2023 - Broken Authentication"]
+    pattern-either:
+      - pattern: jwt.decode(..., verify=False, ...)
+      - pattern: jwt.decode(..., options={..., "verify_signature": False, ...}, ...)
+
+  - id: conformance.redirect.js-open-redirect
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: "Potential open redirect using user-controlled request input; validate against an allowlist of relative paths or trusted origins."
+    metadata:
+      cwe: ["CWE-601: URL Redirection to Untrusted Site ('Open Redirect')"]
+      owasp: ["A01:2021 - Broken Access Control"]
+    pattern-either:
+      - pattern: res.redirect(req.query.$PARAM)
+      - pattern: res.redirect(req.body.$PARAM)
+      - pattern: res.redirect(req.params.$PARAM)
+
+  - id: conformance.redirect.go-open-redirect
+    languages: [go]
+    severity: WARNING
+    message: "Potential open redirect using unvalidated query parameter in http.Redirect."
+    metadata:
+      cwe: ["CWE-601: URL Redirection to Untrusted Site ('Open Redirect')"]
+      owasp: ["A01:2021 - Broken Access Control"]
+    pattern: http.Redirect($W, $R, $R.URL.Query().Get(...), ...)
+
+  - id: conformance.redirect.python-open-redirect
+    languages: [python]
+    severity: WARNING
+    message: "Potential open redirect using user-controlled query parameter."
+    metadata:
+      cwe: ["CWE-601: URL Redirection to Untrusted Site ('Open Redirect')"]
+      owasp: ["A01:2021 - Broken Access Control"]
+    pattern-either:
+      - pattern: redirect(request.args.get(...))
+      - pattern: RedirectResponse(request.query_params.get(...), ...)
+
+  - id: conformance.xss.js-dangerous-html-sink
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Raw HTML injection sink (dangerouslySetInnerHTML or v-html) can cause XSS unless strictly sanitized."
+    metadata:
+      cwe: ["CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"]
+      owasp: ["A03:2021 - Injection"]
+    pattern-either:
+      - pattern: dangerouslySetInnerHTML={{ __html: $X }}
+      - pattern: |
+          {..., dangerouslySetInnerHTML: $X, ...}
+
+  - id: conformance.xss.vue-v-html
+    languages: [generic]
+    paths:
+      include: ["*.vue", "*.html"]
+    severity: WARNING
+    message: "Raw HTML rendering via v-html can cause XSS unless strictly sanitized with DOMPurify."
+    metadata:
+      cwe: ["CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"]
+      owasp: ["A03:2021 - Injection"]
+    pattern-regex: '\bv-html\s*='
+
+  - id: conformance.llm.python-torch-load-unsafe
+    languages: [python]
+    severity: ERROR
+    message: "torch.load() without weights_only=True uses pickle deserialization and enables arbitrary code execution from untrusted model checkpoints."
+    metadata:
+      cwe: ["CWE-502: Deserialization of Untrusted Data"]
+      owasp: ["LLM05:2025 - Supply Chain Vulnerabilities"]
+    patterns:
+      - pattern: torch.load(...)
+      - pattern-not: torch.load(..., weights_only=True, ...)
