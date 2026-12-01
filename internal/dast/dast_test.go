@@ -234,13 +234,13 @@ func TestRunDASTSuiteWithOptions_PropagatesCookiesCSRFAndScopedTags(t *testing.T
 
 	zapJoined := strings.Join(cmds[1].Args, " ")
 	for _, want := range []string{
-		"Cookie",
-		"session_id=sid-1; csrf_token=csrf-1",
-		"X-CSRF-Token",
-		"csrf-1",
+		"-config 'replacer.full_list(0).matchstr=Cookie'",
+		"-config 'replacer.full_list(0).replacement=session_id=sid-1; csrf_token=csrf-1'",
+		"-config 'replacer.full_list(1).matchstr=X-CSRF-Token'",
+		"-config 'replacer.full_list(1).replacement=csrf-1'",
 	} {
 		if !strings.Contains(zapJoined, want) {
-			t.Fatalf("expected zap args to contain %q, got: %v", want, cmds[1].Args)
+			t.Fatalf("expected zap args to contain properly shell-quoted %q, got: %v", want, cmds[1].Args)
 		}
 	}
 

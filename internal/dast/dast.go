@@ -217,6 +217,10 @@ func collectSessionHeaders(opts DASTOptions) []headerPair {
 	return headers
 }
 
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func buildZAPReplacerConfig(opts DASTOptions) string {
 	var extra []headerPair
 	if strings.TrimSpace(opts.CookieHeader) != "" {
@@ -245,9 +249,9 @@ func buildZAPReplacerConfig(opts DASTOptions) string {
 			fmt.Sprintf("-config replacer.full_list(%d).description=auth-header-%d", idx, idx),
 			fmt.Sprintf("-config replacer.full_list(%d).enabled=true", idx),
 			fmt.Sprintf("-config replacer.full_list(%d).matchtype=REQ_HEADER", idx),
-			fmt.Sprintf("-config replacer.full_list(%d).matchstr=%s", idx, h.Name),
+			fmt.Sprintf("-config %s", shellSingleQuote(fmt.Sprintf("replacer.full_list(%d).matchstr=%s", idx, h.Name))),
 			fmt.Sprintf("-config replacer.full_list(%d).regex=false", idx),
-			fmt.Sprintf("-config replacer.full_list(%d).replacement=%s", idx, h.Value),
+			fmt.Sprintf("-config %s", shellSingleQuote(fmt.Sprintf("replacer.full_list(%d).replacement=%s", idx, h.Value))),
 		)
 	}
 	return strings.Join(parts, " ")
