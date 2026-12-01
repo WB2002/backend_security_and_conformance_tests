@@ -834,7 +834,7 @@ func TestTrivyFS_LicenseScannerAndParsing(t *testing.T) {
 		t.Fatalf("expected 1 license finding, got %d (%+v)", len(findings), findings)
 	}
 	f := findings[0]
-	if f.Category != types.CategoryLicense || f.License != "AGPL-3.0-only" || f.PackageName != "agpl-pkg" || f.Tool != "trivy" {
+	if f.Category != types.CategoryLicense || f.Severity != types.SeverityInfo || f.License != "AGPL-3.0-only" || f.PackageName != "agpl-pkg" || f.Tool != "trivy" {
 		t.Fatalf("unexpected license finding: %+v", f)
 	}
 

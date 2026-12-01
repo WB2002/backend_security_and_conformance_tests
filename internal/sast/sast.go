@@ -372,10 +372,6 @@ func ParseTrivyFSOutput(rawJSON []byte, targetDir string) ([]types.SecurityFindi
 				continue
 			}
 			pkgName := strings.TrimSpace(lic.PkgName)
-			sev := types.SeverityInfo
-			if strings.TrimSpace(lic.Severity) != "" {
-				sev = mapSeverity(lic.Severity)
-			}
 			licFile := relTarget
 			if fp := strings.TrimSpace(lic.FilePath); fp != "" {
 				licFile = NormalizeRelativePath(fp, targetDir)
@@ -392,7 +388,7 @@ func ParseTrivyFSOutput(rawJSON []byte, targetDir string) ([]types.SecurityFindi
 				ID:          fmt.Sprintf("trivy-license-%s-%s-%d", pkgName, licName, i+1),
 				Category:    types.CategoryLicense,
 				Tool:        "trivy",
-				Severity:    sev,
+				Severity:    types.SeverityInfo,
 				Title:       title,
 				Description: desc,
 				FilePath:    licFile,
