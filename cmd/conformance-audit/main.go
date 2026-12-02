@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,13 +17,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/aisec"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/cnapp"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/compliance"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/config"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/container"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/continuous"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/dast"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/graph"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/iac"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/iast"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/infra"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/load"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/manifest"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/pentest"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/policy"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/provenance"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/report"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/runner"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/sast"
@@ -64,11 +74,40 @@ func stageEnabled(stages []string, target string) bool {
 	return slices.Contains(stages, target) || slices.Contains(stages, "all")
 }
 
+func parseExtraPorts(raw string) []int {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var ports []int
+	for _, part := range strings.Split(raw, ",") {
+		p, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || p <= 0 || p > 65535 {
+			continue
+		}
+		if !slices.Contains(ports, p) {
+			ports = append(ports, p)
+		}
+	}
+	return ports
+}
+
 func buildDASTOptions(baseURL string, m types.BoilerplateManifest, bearerToken string, stages []string, execMode runner.ExecutionMode) dast.DASTOptions {
+	return buildDASTOptionsFromSession(baseURL, m, pentest.AuthSession{BearerToken: bearerToken}, stages, execMode)
+}
+
+func buildDASTOptionsFromSession(baseURL string, m types.BoilerplateManifest, sess pentest.AuthSession, stages []string, execMode runner.ExecutionMode) dast.DASTOptions {
+	var extraHeaders map[string]string
+	if strings.TrimSpace(sess.CSRFHeaderName) != "" && strings.TrimSpace(sess.CSRFHeaderValue) != "" {
+		extraHeaders = map[string]string{
+			strings.TrimSpace(sess.CSRFHeaderName): strings.TrimSpace(sess.CSRFHeaderValue),
+		}
+	}
 	return dast.DASTOptions{
 		BaseURL:        baseURL,
 		OpenAPIURL:     m.OpenAPIURL,
-		BearerToken:    bearerToken,
+		BearerToken:    sess.BearerToken,
+		CookieHeader:   sess.CookieHeader,
+		ExtraHeaders:   extraHeaders,
 		RequireOpenAPI: stageEnabled(stages, "dast"),
 		Mode:           execMode,
 	}
@@ -120,8 +159,8 @@ func resolveDiagnosticsCapability(baseURL string, diag *types.DiagnosticsCapabil
 	return &cp
 }
 
-func shouldMonitorEgress(stages []string, pid int, container string) bool {
-	if pid <= 0 && strings.TrimSpace(container) == "" {
+func shouldMonitorEgress(stages []string, pid int, containerName string) bool {
+	if pid <= 0 && strings.TrimSpace(containerName) == "" {
 		return false
 	}
 	return stageEnabled(stages, "dast") || stageEnabled(stages, "pentest") || stageEnabled(stages, "load")
@@ -259,6 +298,41 @@ func readContainedRegularFile(targetDir, relPath string, maxBytes int64) ([]byte
 	return data, true
 }
 
+func readKeyFileCapped(path string, maxBytes int64) ([]byte, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, errors.New("key path is empty")
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("key path %q is not a regular file", path)
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("key file %q exceeds %d byte cap", path, maxBytes)
+	}
+	return data, nil
+}
+
 func loadOpenAPIDoc(ctx context.Context, targetDir, baseURL, openAPIURL string) []byte {
 	trimmed := strings.TrimSpace(openAPIURL)
 	if trimmed != "" && !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
@@ -307,6 +381,20 @@ func runGraphAndArchitectureStage(
 	card *types.ConformanceScorecard,
 	stageErrors *[]string,
 ) {
+	_ = runGraphAndArchitectureStageWithSBOM(ctx, targetDir, m, baseURL, stages, execMode, onlineEnrich, card, stageErrors)
+}
+
+func runGraphAndArchitectureStageWithSBOM(
+	ctx context.Context,
+	targetDir string,
+	m types.BoilerplateManifest,
+	baseURL string,
+	stages []string,
+	execMode runner.ExecutionMode,
+	onlineEnrich bool,
+	card *types.ConformanceScorecard,
+	stageErrors *[]string,
+) []byte {
 	if stageEnabled(stages, "leak-sast") && !stageEnabled(stages, "sast") {
 		leakFindings, err := sast.ScanStaticResourceLeaks(targetDir, m.Language)
 		if err != nil {
@@ -316,7 +404,7 @@ func runGraphAndArchitectureStage(
 	}
 
 	if !stageEnabled(stages, "graph") && !stageEnabled(stages, "source-graph") {
-		return
+		return nil
 	}
 
 	srcG, err := graph.BuildSourceGraphFromDir(targetDir, m.Language)
@@ -324,14 +412,19 @@ func runGraphAndArchitectureStage(
 		*stageErrors = append(*stageErrors, fmt.Sprintf("Source graph build error: %v", err))
 	}
 	var sbomG types.DependencyGraph
+	var sbomBytes []byte
 	if stageEnabled(stages, "graph") {
 		var scaFindings []types.SecurityFinding
 		var sbomErr error
-		sbomG, scaFindings, sbomErr = graph.RunSBOMAndOSVScan(ctx, targetDir, execMode, nil)
+		sbomG, scaFindings, sbomBytes, sbomErr = graph.RunSBOMAndOSVScanWithSBOM(ctx, targetDir, execMode, nil)
 		if sbomErr != nil {
 			*stageErrors = append(*stageErrors, fmt.Sprintf("SBOM/OSV graph stage error: %v", sbomErr))
 		} else {
 			card.Findings = append(card.Findings, scaFindings...)
+		}
+	} else {
+		if synth, synthErr := graph.SynthesizeCycloneDXFromLockfiles(targetDir); synthErr == nil && len(synth) > 0 {
+			sbomBytes = synth
 		}
 	}
 
@@ -340,6 +433,13 @@ func runGraphAndArchitectureStage(
 	card.Findings = graph.EnrichFindingsWithEPSS(ctx, linkedFindings, onlineEnrich)
 
 	openAPIDoc := loadOpenAPIDoc(ctx, targetDir, baseURL, m.OpenAPIURL)
+	if len(openAPIDoc) > 0 {
+		var publicRoutes []string
+		if m.Architecture != nil {
+			publicRoutes = m.Architecture.PublicRoutes
+		}
+		card.Findings = append(card.Findings, graph.LintOpenAPISecurity(openAPIDoc, publicRoutes)...)
+	}
 	if m.Architecture != nil || len(openAPIDoc) > 0 {
 		files := collectSourceFiles(targetDir, m.Language)
 		archSrc, archFindings := graph.AnalyzeArchitectureAndRouteFlows(targetDir, files, linkedSrc, m.Architecture, openAPIDoc)
@@ -349,6 +449,7 @@ func runGraphAndArchitectureStage(
 
 	card.SourceGraph = linkedSrc
 	card.PackageGraph = linkedPkg
+	return sbomBytes
 }
 
 func runLoadAndMemoryStage(
@@ -358,14 +459,14 @@ func runLoadAndMemoryStage(
 	profile load.LoadProfile,
 	execMode runner.ExecutionMode,
 	pid int,
-	container string,
+	containerName string,
 	warmup time.Duration,
 	cooldown time.Duration,
 	pol types.SecurityPolicy,
 	card *types.ConformanceScorecard,
 	stageErrors *[]string,
 ) {
-	sampling := pid > 0 || strings.TrimSpace(container) != ""
+	sampling := pid > 0 || strings.TrimSpace(containerName) != ""
 	diag := resolveDiagnosticsCapability(baseURL, m.Capabilities.Diagnostics)
 
 	var preDiag *types.RuntimeTelemetrySnapshot
@@ -377,7 +478,7 @@ func runLoadAndMemoryStage(
 		var memCtx context.Context
 		memCtx, memCancel = context.WithCancel(ctx)
 		defer memCancel()
-		sampleCh = load.StartMemorySampler(memCtx, pid, container, time.Second)
+		sampleCh = load.StartMemorySampler(memCtx, pid, containerName, time.Second)
 	}
 
 	summary, err := load.RunK6LoadTest(ctx, m, baseURL, profile, execMode, nil)
@@ -425,6 +526,334 @@ func runLoadAndMemoryStage(
 	card.LoadTest = summary
 }
 
+type auditRunOptions struct {
+	TargetDir     string
+	BaseURL       string
+	Manifest      types.BoilerplateManifest
+	Stages        []string
+	LoadProfile   load.LoadProfile
+	OutputDir     string
+	Mode          runner.ExecutionMode
+	ImageRef      string
+	Container     string
+	PID           int
+	OnlineEnrich  bool
+	Warmup        time.Duration
+	Cooldown      time.Duration
+	Policy        types.SecurityPolicy
+	Waivers       types.WaiverFile
+	HasWaivers    bool
+	Config        config.ConformanceConfig
+	SBOMPath      string
+	SignKeyPath   string
+	VerifyPubPath string
+	TLSAddr       string
+	ExtraPorts    []int
+}
+
+func runAuditPipeline(ctx context.Context, opts auditRunOptions) (types.ConformanceScorecard, types.PolicyEvaluationResult, report.ReportBundlePaths, error) {
+	hasStage := func(s string) bool {
+		return stageEnabled(opts.Stages, s)
+	}
+
+	m := opts.Manifest
+	card := types.ConformanceScorecard{
+		TargetName: m.Name,
+		Language:   m.Language,
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
+	}
+
+	var stageErrors []string
+	var sbomBytes []byte
+	var cnappYAML []byte
+
+	if opts.TargetDir != "" && hasStage("supplychain") {
+		scFindings, err := supplychain.ScanRepositoryWithOptions(ctx, opts.TargetDir, m.Language, supplychain.ScanOptions{
+			OnlineEnrich: opts.OnlineEnrich,
+		})
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("Supply-chain stage execution error: %v", err))
+		}
+		card.Findings = append(card.Findings, scFindings...)
+	}
+
+	if opts.TargetDir != "" && hasStage("sast") {
+		findings, err := sast.RunSASTSuiteWithOptions(ctx, opts.TargetDir, m.Language, opts.Mode, nil)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("SAST stage execution error: %v", err))
+		}
+		card.Findings = append(card.Findings, findings...)
+	}
+
+	if strings.TrimSpace(opts.ImageRef) != "" && hasStage("sast") && !hasStage("container") {
+		imgFindings, err := sast.RunTrivyImageScan(ctx, opts.ImageRef, opts.Mode, nil)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("Container image scan error: %v", err))
+		}
+		card.Findings = append(card.Findings, imgFindings...)
+	}
+
+	if opts.TargetDir != "" {
+		sbomBytes = runGraphAndArchitectureStageWithSBOM(ctx, opts.TargetDir, m, opts.BaseURL, opts.Stages, opts.Mode, opts.OnlineEnrich, &card, &stageErrors)
+	}
+
+	if opts.TargetDir != "" && hasStage("iac") {
+		iacFindings, err := iac.ScanRepository(ctx, opts.TargetDir, opts.Mode, nil)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("IaC stage execution error: %v", err))
+		}
+		card.Findings = append(card.Findings, iacFindings...)
+	}
+
+	if (strings.TrimSpace(opts.ImageRef) != "" || strings.TrimSpace(opts.Container) != "") && hasStage("container") {
+		ctrFindings, err := container.AuditContainerAndImage(ctx, opts.ImageRef, strings.TrimSpace(opts.Container), opts.Mode, nil, nil)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("Container stage execution error: %v", err))
+		}
+		card.Findings = append(card.Findings, ctrFindings...)
+		if strings.TrimSpace(opts.ImageRef) != "" {
+			cosignFindings, _, cosignErr := provenance.VerifyContainerCosign(ctx, opts.ImageRef, opts.VerifyPubPath, opts.Mode, nil)
+			if cosignErr != nil {
+				stageErrors = append(stageErrors, fmt.Sprintf("Container cosign verification error: %v", cosignErr))
+			}
+			card.Findings = append(card.Findings, cosignFindings...)
+		}
+	}
+
+	if opts.TargetDir != "" && hasStage("ai") {
+		aiFindings, err := aisec.ScanRepository(opts.TargetDir, m.Language)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("AI security stage execution error: %v", err))
+		}
+		card.Findings = append(card.Findings, aiFindings...)
+	}
+
+	if hasStage("continuous") && strings.TrimSpace(opts.SBOMPath) != "" {
+		rescanG, rescanFindings, rescanSBOM, err := continuous.RescanCycloneDXSBOM(ctx, opts.SBOMPath, opts.OnlineEnrich, opts.Mode, nil)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("Continuous SBOM re-scan error: %v", err))
+		} else {
+			card.Findings = append(card.Findings, rescanFindings...)
+			if len(card.PackageGraph.Nodes) == 0 {
+				card.PackageGraph = rescanG
+			}
+			if len(sbomBytes) == 0 {
+				sbomBytes = rescanSBOM
+			}
+		}
+	}
+
+	var egressCancel context.CancelFunc
+	var egressCh <-chan []types.EgressViolation
+	if opts.BaseURL != "" && shouldMonitorEgress(opts.Stages, opts.PID, opts.Container) {
+		var egressCtx context.Context
+		egressCtx, egressCancel = context.WithCancel(ctx)
+		egressCh = pentest.MonitorRuntimeEgress(egressCtx, pentest.EgressMonitorOptions{
+			PID:           opts.PID,
+			ContainerName: strings.TrimSpace(opts.Container),
+			AllowedHosts:  collectAllowedEgressHosts(opts.BaseURL, opts.Config),
+		})
+	}
+
+	var iastCollector *iast.Collector
+	if hasStage("iast") || (m.Capabilities.IAST != nil && m.Capabilities.IAST.Enabled) {
+		listenPort := 0
+		if m.Capabilities.IAST != nil && m.Capabilities.IAST.ListenPort > 0 {
+			listenPort = m.Capabilities.IAST.ListenPort
+		}
+		c, iastErr := iast.StartCollector(listenPort)
+		if iastErr != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("IAST collector startup error: %v", iastErr))
+		} else {
+			if opts.Config.MockUpstreamPort > 0 {
+				c.SetCanaryPort(opts.Config.MockUpstreamPort)
+			}
+			iastCollector = c
+			fmt.Fprintf(os.Stderr, "IAST collector listening at %s\n", c.Endpoint())
+		}
+	}
+
+	if opts.BaseURL != "" && hasStage("dast") {
+		var authSess pentest.AuthSession
+		if m.Capabilities.Auth != nil {
+			sess, sessErr := pentest.AcquireAuthSession(opts.BaseURL, m)
+			if sessErr != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not acquire DAST auth session: %v\n", sessErr)
+			} else {
+				authSess = sess
+			}
+		}
+		dFindings, err := dast.RunDASTSuiteWithOptions(ctx, buildDASTOptionsFromSession(opts.BaseURL, m, authSess, opts.Stages, opts.Mode), nil)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("DAST stage execution error: %v", err))
+		}
+		card.Findings = append(card.Findings, dFindings...)
+	}
+
+	if opts.BaseURL != "" && hasStage("pentest") {
+		ptResults, err := pentest.RunAutomatedPenTestSuite(ctx, opts.BaseURL, m, opts.Config.MockUpstreamPort)
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("Pen-Test stage execution error: %v", err))
+		}
+		card.PenTestResults = append(card.PenTestResults, ptResults...)
+	}
+
+	if (opts.BaseURL != "" || strings.TrimSpace(opts.TLSAddr) != "") && hasStage("infra") {
+		infraChecks, infraFindings := infra.ScanTargetInfra(ctx, opts.BaseURL, m.Capabilities.Infra, strings.TrimSpace(opts.TLSAddr), opts.ExtraPorts)
+		card.PenTestResults = append(card.PenTestResults, infraChecks...)
+		card.Findings = append(card.Findings, infraFindings...)
+	}
+
+	if opts.BaseURL != "" && hasStage("load") {
+		runLoadAndMemoryStage(ctx, m, opts.BaseURL, opts.LoadProfile, opts.Mode, opts.PID, strings.TrimSpace(opts.Container), opts.Warmup, opts.Cooldown, opts.Policy, &card, &stageErrors)
+	}
+
+	if egressCancel != nil {
+		egressCancel()
+		violations := <-egressCh
+		card.EgressViolations = violations
+		card.Findings = append(card.Findings, pentest.EgressViolationsToFindings(violations)...)
+	}
+
+	if iastCollector != nil {
+		card.Findings = append(card.Findings, iastCollector.Findings()...)
+		_ = iastCollector.Close()
+	}
+
+	if hasStage("cnapp") {
+		yamlBundle, cnappFindings, err := cnapp.GenerateAndAuditRuntimePolicies(opts.TargetDir, m, collectAllowedEgressHosts(opts.BaseURL, opts.Config))
+		if err != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("CNAPP runtime policy stage error: %v", err))
+		} else {
+			cnappYAML = yamlBundle
+			card.Findings = append(card.Findings, cnappFindings...)
+		}
+	}
+
+	// Deduplicate SCA findings and enrich with OWASP/ASVS/SLSA/LLM compliance mapping prior to waiver & policy gates.
+	card.Findings = graph.DeduplicateFindings(card.Findings)
+	card, _ = compliance.EnrichAndSummarize(card, opts.Stages)
+
+	var waiverErrs []string
+	var waiverWarnings []string
+	if opts.HasWaivers {
+		now := time.Now().UTC()
+		card, waiverErrs = policy.ApplySecurityWaivers(card, opts.Waivers, now)
+		waiverWarnings = policy.CheckExpiringWaivers(opts.Waivers, now, opts.Policy.WaiverExpiryWarningDays)
+	}
+
+	// Build SLSA v1.0 provenance statement + optional Ed25519 DSSE signature & verification.
+	var stmtBytes []byte
+	var sigBytes []byte
+	subjects := make(map[string][]byte)
+	if sarifBytes, sarifErr := report.GenerateSARIFReport(card); sarifErr == nil && len(sarifBytes) > 0 {
+		subjects["results.sarif"] = sarifBytes
+	}
+	if len(sbomBytes) > 0 {
+		subjects["sbom.cdx.json"] = sbomBytes
+	}
+	if len(cnappYAML) > 0 {
+		subjects["cnapp-runtime-policies.yaml"] = cnappYAML
+	}
+	if scPreview, scErr := json.Marshal(card); scErr == nil && len(scPreview) > 0 {
+		subjects["scorecard.json"] = scPreview
+	}
+
+	if len(subjects) > 0 {
+		builtStmt, digests, provErr := provenance.BuildSLSAStatement(subjects, opts.TargetDir, provenance.DefaultBuilderID, opts.ImageRef)
+		if provErr != nil {
+			stageErrors = append(stageErrors, fmt.Sprintf("SLSA provenance build error: %v", provErr))
+		} else {
+			stmtBytes = builtStmt
+			provSummary := &types.ProvenanceSummary{
+				StatementPath:  "provenance.intoto.jsonl",
+				SubjectDigests: digests,
+				BuilderID:      provenance.DefaultBuilderID,
+			}
+			if len(sbomBytes) > 0 {
+				provSummary.SBOMPath = "sbom.cdx.json"
+			}
+			if strings.TrimSpace(opts.SignKeyPath) != "" {
+				privKey, kErr := readKeyFileCapped(opts.SignKeyPath, maxOpenAPIDocBytes)
+				if kErr != nil {
+					stageErrors = append(stageErrors, fmt.Sprintf("Read signing key %s: %v", opts.SignKeyPath, kErr))
+				} else {
+					signedEnv, sErr := provenance.SignDSSE(provenance.DefaultPayloadType, stmtBytes, privKey)
+					if sErr != nil {
+						stageErrors = append(stageErrors, fmt.Sprintf("DSSE signing failed: %v", sErr))
+					} else {
+						sigBytes = signedEnv
+						provSummary.Signed = true
+						provSummary.SignaturePath = "provenance.intoto.sig.json"
+						if strings.TrimSpace(opts.VerifyPubPath) != "" {
+							pubKey, pErr := readKeyFileCapped(opts.VerifyPubPath, maxOpenAPIDocBytes)
+							if pErr != nil {
+								stageErrors = append(stageErrors, fmt.Sprintf("Read verify public key %s: %v", opts.VerifyPubPath, pErr))
+							} else if _, vErr := provenance.VerifyDSSE(sigBytes, pubKey); vErr != nil {
+								stageErrors = append(stageErrors, fmt.Sprintf("DSSE verification failed: %v", vErr))
+							} else {
+								provSummary.Verified = true
+							}
+						} else {
+							provSummary.Verified = true
+						}
+					}
+				}
+			}
+			card.Provenance = provSummary
+		}
+	}
+
+	polRes := policy.EvaluateSecurityPolicy(card, opts.Policy)
+	if len(waiverWarnings) > 0 {
+		polRes.Warnings = append(polRes.Warnings, waiverWarnings...)
+	}
+	if len(waiverErrs) > 0 {
+		polRes.Passed = false
+		polRes.Violations = append(polRes.Violations, waiverErrs...)
+	}
+	if len(stageErrors) > 0 {
+		polRes.Passed = false
+		polRes.Violations = append(polRes.Violations, stageErrors...)
+	}
+
+	extra := report.ExtraBundleArtifacts{
+		SBOM:                sbomBytes,
+		CNAPPPoliciesYAML:   cnappYAML,
+		ProvenanceStatement: stmtBytes,
+		ProvenanceSignature: sigBytes,
+	}
+
+	targetOutDir := filepath.Join(opts.OutputDir, card.TargetName)
+	paths, err := report.WriteReportBundleWithArtifacts(targetOutDir, card, polRes, extra)
+	if err != nil {
+		return card, polRes, paths, err
+	}
+
+	if opts.TargetDir != "" {
+		regoDenies, regoWarnings, regoErr := policy.RunOptionalRegoPolicies(ctx, opts.TargetDir, paths.ScorecardPath, opts.Mode, nil)
+		if regoErr != nil {
+			polRes.Passed = false
+			polRes.Violations = append(polRes.Violations, fmt.Sprintf("Rego policy execution error: %v", regoErr))
+		}
+		if len(regoWarnings) > 0 {
+			polRes.Warnings = append(polRes.Warnings, regoWarnings...)
+		}
+		if len(regoDenies) > 0 {
+			polRes.Passed = false
+			polRes.Violations = append(polRes.Violations, regoDenies...)
+		}
+		if regoErr != nil || len(regoDenies) > 0 || len(regoWarnings) > 0 {
+			paths, err = report.WriteReportBundleWithArtifacts(targetOutDir, card, polRes, extra)
+			if err != nil {
+				return card, polRes, paths, err
+			}
+		}
+	}
+
+	return card, polRes, paths, nil
+}
+
 func main() {
 	cfg := config.LoadConfig(os.Getenv)
 
@@ -432,18 +861,23 @@ func main() {
 	targetFlag := flag.String("target", "", "Path to target boilerplate source repository")
 	urlFlag := flag.String("url", cfg.BaseURL, "Running boilerplate Base URL")
 	manifestFlag := flag.String("manifest", "", "Path to boilerplate.manifest.json")
-	stagesFlag := flag.String("stages", "supplychain,sast,graph,dast,pentest,load", "Comma-separated stages to execute (supplychain,sast,leak-sast,graph,source-graph,dast,pentest,load,all)")
+	stagesFlag := flag.String("stages", "supplychain,sast,graph,dast,pentest,load", "Comma-separated stages to execute (supplychain,sast,leak-sast,graph,source-graph,iac,container,ai,dast,pentest,iast,infra,load,cnapp,continuous,all)")
 	profileFlag := flag.String("profile", string(load.ProfileBaseline), "k6 load profile (baseline|stress|soak)")
 	outputFlag := flag.String("output", "reports", "Output directory for report bundle")
 	modeFlag := flag.String("mode", string(runner.ModeAuto), "Tool execution mode (auto|docker|local)")
-	imageFlag := flag.String("image", "", "Optional container image reference to scan with Trivy")
+	imageFlag := flag.String("image", "", "Optional container image reference to scan with Trivy/container/cosign")
 	policyFlag := flag.String("policy", "", "Optional path to custom security policy JSON file")
 	waiversFlag := flag.String("waivers", "", "Optional path to expiring security waivers JSON file")
-	containerFlag := flag.String("container", os.Getenv("CONFORMANCE_TARGET_CONTAINER"), "Optional Docker container name/ID to sample for memory leak detection")
+	containerFlag := flag.String("container", os.Getenv("CONFORMANCE_TARGET_CONTAINER"), "Optional Docker container name/ID to sample for memory leak detection and container posture checks")
 	pidFlag := flag.Int("pid", defaultPID, "Optional host process PID to sample for memory leak detection")
 	onlineEnrichFlag := flag.Bool("online-enrich", false, "Enable online package age and EPSS CVE enrichment")
 	warmupFlag := flag.Duration("warmup", 0, "Memory soak warmup window (default 5s on baseline/stress, 20s on soak)")
 	cooldownFlag := flag.Duration("cooldown", 0, "Memory soak cooldown window (default 5s on baseline/stress, 30s on soak)")
+	sbomFlag := flag.String("sbom", "", "Optional path to existing CycloneDX SBOM JSON file for continuous re-scan")
+	signKeyFlag := flag.String("sign-key", "", "Optional path to Ed25519 private key file (hex or PEM) for signing SLSA provenance")
+	verifyPubFlag := flag.String("verify-pub", "", "Optional path to Ed25519 public key file (hex or PEM) for verifying SLSA provenance")
+	tlsAddrFlag := flag.String("tls-addr", "", "Optional host:port override for TLS/SSL posture checks in the infra stage")
+	infraPortsFlag := flag.String("infra-ports", "", "Optional comma-separated extra TCP ports to probe in the infra stage")
 	flag.Parse()
 
 	var warmupSet, cooldownSet bool
@@ -473,9 +907,6 @@ func main() {
 	}
 
 	stages := parseStages(*stagesFlag)
-	hasStage := func(s string) bool {
-		return stageEnabled(stages, s)
-	}
 
 	var m types.BoilerplateManifest
 	if *manifestFlag != "" {
@@ -512,9 +943,6 @@ func main() {
 		}
 	}
 
-	ctx := context.Background()
-	execMode := runner.ExecutionMode(*modeFlag)
-
 	pol := policy.StrictSecurityPolicy()
 	if strings.TrimSpace(*policyFlag) != "" {
 		loadedPol, err := policy.LoadPolicyFile(*policyFlag)
@@ -548,120 +976,60 @@ func main() {
 		}
 	}
 
-	card := types.ConformanceScorecard{
-		TargetName: m.Name,
-		Language:   m.Language,
-		Timestamp:  time.Now().UTC().Format(time.RFC3339),
-	}
-
-	var stageErrors []string
-
-	if targetDir != "" && hasStage("supplychain") {
-		scFindings, err := supplychain.ScanRepositoryWithOptions(ctx, targetDir, m.Language, supplychain.ScanOptions{
-			OnlineEnrich: *onlineEnrichFlag,
-		})
-		if err != nil {
-			stageErrors = append(stageErrors, fmt.Sprintf("Supply-chain stage execution error: %v", err))
-		}
-		card.Findings = append(card.Findings, scFindings...)
-	}
-
-	if targetDir != "" && hasStage("sast") {
-		findings, err := sast.RunSASTSuiteWithOptions(ctx, targetDir, m.Language, execMode, nil)
-		if err != nil {
-			stageErrors = append(stageErrors, fmt.Sprintf("SAST stage execution error: %v", err))
-		}
-		card.Findings = append(card.Findings, findings...)
-	}
-
-	if strings.TrimSpace(*imageFlag) != "" && hasStage("sast") {
-		imgFindings, err := sast.RunTrivyImageScan(ctx, *imageFlag, execMode, nil)
-		if err != nil {
-			stageErrors = append(stageErrors, fmt.Sprintf("Container image scan error: %v", err))
-		}
-		card.Findings = append(card.Findings, imgFindings...)
-	}
-
-	if targetDir != "" {
-		runGraphAndArchitectureStage(ctx, targetDir, m, *urlFlag, stages, execMode, *onlineEnrichFlag, &card, &stageErrors)
-	}
-
-	var egressCancel context.CancelFunc
-	var egressCh <-chan []types.EgressViolation
-	if *urlFlag != "" && shouldMonitorEgress(stages, *pidFlag, *containerFlag) {
-		var egressCtx context.Context
-		egressCtx, egressCancel = context.WithCancel(ctx)
-		egressCh = pentest.MonitorRuntimeEgress(egressCtx, pentest.EgressMonitorOptions{
-			PID:           *pidFlag,
-			ContainerName: strings.TrimSpace(*containerFlag),
-			AllowedHosts:  collectAllowedEgressHosts(*urlFlag, cfg),
-		})
-	}
-
-	if *urlFlag != "" && hasStage("dast") {
-		var bearerToken string
-		if m.Capabilities.Auth != nil {
-			tok, tokErr := pentest.AcquireBearerToken(*urlFlag, m)
-			if tokErr != nil {
-				fmt.Fprintf(os.Stderr, "Warning: could not acquire DAST bearer token: %v\n", tokErr)
-			} else {
-				bearerToken = tok
-			}
-		}
-		dFindings, err := dast.RunDASTSuiteWithOptions(ctx, buildDASTOptions(*urlFlag, m, bearerToken, stages, execMode), nil)
-		if err != nil {
-			stageErrors = append(stageErrors, fmt.Sprintf("DAST stage execution error: %v", err))
-		}
-		card.Findings = append(card.Findings, dFindings...)
-	}
-
-	if *urlFlag != "" && hasStage("pentest") {
-		ptResults, err := pentest.RunAutomatedPenTestSuite(ctx, *urlFlag, m, cfg.MockUpstreamPort)
-		if err != nil {
-			stageErrors = append(stageErrors, fmt.Sprintf("Pen-Test stage execution error: %v", err))
-		}
-		card.PenTestResults = ptResults
-	}
-
-	if *urlFlag != "" && hasStage("load") {
-		runLoadAndMemoryStage(ctx, m, *urlFlag, loadProfile, execMode, *pidFlag, strings.TrimSpace(*containerFlag), warmupDur, cooldownDur, pol, &card, &stageErrors)
-	}
-
-	if egressCancel != nil {
-		egressCancel()
-		violations := <-egressCh
-		card.EgressViolations = violations
-		card.Findings = append(card.Findings, pentest.EgressViolationsToFindings(violations)...)
-	}
-
-	var waiverErrs []string
-	if hasWaivers {
-		card, waiverErrs = policy.ApplySecurityWaivers(card, waiverFile, time.Now().UTC())
-	}
-
-	polRes := policy.EvaluateSecurityPolicy(card, pol)
-	if len(waiverErrs) > 0 {
-		polRes.Passed = false
-		polRes.Violations = append(polRes.Violations, waiverErrs...)
-	}
-	if len(stageErrors) > 0 {
-		polRes.Passed = false
-		polRes.Violations = append(polRes.Violations, stageErrors...)
-	}
-
-	targetOutDir := filepath.Join(*outputFlag, card.TargetName)
-	paths, err := report.WriteReportBundle(targetOutDir, card, polRes)
+	card, polRes, paths, err := runAuditPipeline(context.Background(), auditRunOptions{
+		TargetDir:     targetDir,
+		BaseURL:       *urlFlag,
+		Manifest:      m,
+		Stages:        stages,
+		LoadProfile:   loadProfile,
+		OutputDir:     *outputFlag,
+		Mode:          runner.ExecutionMode(*modeFlag),
+		ImageRef:      *imageFlag,
+		Container:     *containerFlag,
+		PID:           *pidFlag,
+		OnlineEnrich:  *onlineEnrichFlag,
+		Warmup:        warmupDur,
+		Cooldown:      cooldownDur,
+		Policy:        pol,
+		Waivers:       waiverFile,
+		HasWaivers:    hasWaivers,
+		Config:        cfg,
+		SBOMPath:      *sbomFlag,
+		SignKeyPath:   *signKeyFlag,
+		VerifyPubPath: *verifyPubFlag,
+		TLSAddr:       *tlsAddrFlag,
+		ExtraPorts:    parseExtraPorts(*infraPortsFlag),
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error writing report bundle: %v\n", err)
 		os.Exit(2)
 	}
 
 	fmt.Printf("Report bundle generated for %s:\n", card.TargetName)
-	fmt.Printf("  Scorecard: %s\n", paths.ScorecardPath)
-	fmt.Printf("  Checksum:  %s\n", paths.ChecksumPath)
-	fmt.Printf("  SARIF 2.1: %s\n", paths.SARIFPath)
-	fmt.Printf("  Mermaid:   %s\n", paths.MermaidPath)
-	fmt.Printf("  Dashboard: %s\n", paths.HTMLPath)
+	fmt.Printf("  Scorecard:  %s\n", paths.ScorecardPath)
+	fmt.Printf("  Checksum:   %s\n", paths.ChecksumPath)
+	fmt.Printf("  SARIF 2.1:  %s\n", paths.SARIFPath)
+	fmt.Printf("  Mermaid:    %s\n", paths.MermaidPath)
+	fmt.Printf("  Dashboard:  %s\n", paths.HTMLPath)
+	if paths.SBOMPath != "" {
+		fmt.Printf("  SBOM:       %s\n", paths.SBOMPath)
+	}
+	if paths.CNAPPPath != "" {
+		fmt.Printf("  CNAPP YAML: %s\n", paths.CNAPPPath)
+	}
+	if paths.ProvenancePath != "" {
+		fmt.Printf("  Provenance: %s\n", paths.ProvenancePath)
+	}
+	if paths.SignaturePath != "" {
+		fmt.Printf("  Signature:  %s\n", paths.SignaturePath)
+	}
+
+	if len(polRes.Warnings) > 0 {
+		fmt.Fprintf(os.Stderr, "Policy evaluation warnings (%d):\n", len(polRes.Warnings))
+		for _, w := range polRes.Warnings {
+			fmt.Fprintf(os.Stderr, "  ! %s\n", w)
+		}
+	}
 
 	if !polRes.Passed {
 		fmt.Fprintf(os.Stderr, "Policy evaluation FAILED (%d violations):\n", len(polRes.Violations))

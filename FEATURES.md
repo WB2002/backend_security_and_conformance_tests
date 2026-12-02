@@ -21,19 +21,35 @@ Stages are selected with `--stages` (comma-separated). Use `all` to run every st
 
 | Stage | What it does | Requires `--target` | Requires `--url` |
 |-------|----------------|---------------------|------------------|
-| `supplychain` | Git hook posture, lockfile integrity, obfuscation/binary heuristics, Unicode homoglyph checks | Yes | No |
-| `sast` | Semgrep (custom rules + taint flows), Gitleaks, Trivy filesystem/IaC | Yes | No |
-| `leak-sast` | Standalone Semgrep leak-oriented pass (without full `sast` suite) | Yes | No |
-| `graph` / `source-graph` | Polyglot source module graph, layer rules, route findings, SBOM (CycloneDX + OSV/Trivy), package cycles, toxic-cycle overlay | Yes | No* |
-| `dast` | OWASP ZAP, Nuclei, Schemathesis (OpenAPI-driven when configured) | Yes** | Yes |
-| `pentest` | Manifest-driven black-box checks (JWT/session, HTTP hardening, BOLA/IDOR, RBAC, injection, SSRF canary, WebSockets, race/TOCTOU bursts, DNS rebind probes, etc.) | Yes** | Yes |
+| `supplychain` | Git hook posture, lockfile integrity, GitHub/GitLab CI hardening, obfuscation/binary heuristics, Unicode homoglyph checks | Yes | No |
+| `sast` | Semgrep (custom OWASP Web/API/LLM rules + taint flows), Gitleaks + pure-Go secret scanner, Trivy filesystem | Yes | No |
+| `leak-sast` | Standalone static resource-leak pass (without full `sast` suite) | Yes | No |
+| `graph` / `source-graph` | Polyglot source module graph, layer rules, route findings, OpenAPI security linter, CycloneDX SBOM + OSV/KEV/EPSS/license extraction, package cycles, toxic-cycle overlay | Yes | No* |
+| `iac` | Dockerfile, Docker Compose, Kubernetes, Helm, and Terraform security posture checks (+ optional Checkov/Trivy) | Yes | No |
+| `container` | Container image vulnerability scan (Trivy), runtime `docker inspect` / `docker image inspect` hardening, and optional Sigstore Cosign verification | No | No |
+| `ai` | Coding-agent rule/skill prompt-injection & MCP secret scanning, plus OWASP LLM Top 10 source checks | Yes | No |
+| `dast` | OWASP ZAP, Nuclei, Schemathesis with authenticated session (Bearer, Cookie, CSRF) propagation | Yes** | Yes |
+| `pentest` | Manifest-driven black-box checks (JWT/session, HTTP hardening, BOLA/IDOR, BOPLA, RBAC, injection, SSRF canary, WebSockets, race/TOCTOU bursts, DNS rebind, OWASP LLM probes) | Yes** | Yes |
+| `iast` | Local loopback OTLP/HTTP trace & webhook collector flagging runtime tainted SQL, shell exec, path traversal, and SSRF spans | No | Yes |
+| `infra` | TLS/SSL version & cipher posture, certificate expiry, and exposed sensitive TCP port probes | No | Yes*** |
 | `load` | Grafana k6 (`baseline` / `stress` / `soak`) with optional container/host memory leak sampling | Yes** | Yes |
+| `cnapp` | Generates least-privilege Kubernetes `NetworkPolicy` + Pod `securityContext` + `seccomp` bundle and audits existing runtime policies | No | No |
+| `continuous` | Offline/online re-scan of an existing CycloneDX `sbom.cdx.json` (`--sbom`) against `osv-scanner --sbom`, CISA KEV, licenses, and optional FIRST EPSS | No | No |
 
 \* Architecture graph is built from source; SBOM/CVE enrichment uses the target tree.  
-\** Manifest defaults are inferred from `boilerplate.manifest.json` when present.
+\** Manifest defaults are inferred from `boilerplate.manifest.json` when present.  
+\*** Or `--tls-addr host:port` for direct TLS probing.
 
 **Default stages** (if you omit `--stages`):  
 `supplychain,sast,graph,dast,pentest,load`
+
+### Additional CLI flags
+
+- `--sbom <path>` — Existing CycloneDX SBOM JSON file for `continuous` re-scan
+- `--sign-key <path>` — Ed25519 private key file (hex or PEM) for signing SLSA v1.0 provenance (`provenance.intoto.sig.json`)
+- `--verify-pub <path>` — Ed25519 public key file (hex or PEM) for verifying DSSE provenance signatures (and Cosign key ref)
+- `--tls-addr <host:port>` — Override target address for TLS/SSL posture checks in `infra`
+- `--infra-ports <csv>` — Extra TCP ports to probe in `infra` (e.g. `5432,6379,9200`)
 
 ### Tool execution
 

@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -27,12 +28,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/aisec"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/cnapp"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/compliance"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/graph"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/iac"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/iast"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/load"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/manifest"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/pentest"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/policy"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/provenance"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/report"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/runner"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/sast"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/supplychain"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/types"
@@ -1236,4 +1244,252 @@ func TestSiblingBoilerplateManifestsCompatibility(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestCanaryE2E_FullOWASP13Capabilities_VulnerableFailsAndHardenedPasses(t *testing.T) {
+	noToolExec := func(ctx context.Context, cmd runner.ResolvedCommand) (runner.ToolExecutionResult, error) {
+		return runner.ToolExecutionResult{ExitCode: -1}, exec.ErrNotFound
+	}
+
+	t.Run("VulnerableTargetFailsAllNewOWASPGates", func(t *testing.T) {
+		repoDir := t.TempDir()
+		writeFixtureFile(t, repoDir, "Dockerfile", "FROM node:latest\nENV OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop\nCMD [\"node\", \"server.js\"]\n")
+		writeFixtureFile(t, repoDir, "agent.py", "import torch\n\ndef run(user_input):\n    model = torch.load('model.pt')\n    llm_output = client.chat.completions.create(model='gpt-4', messages=[{'role': 'user', 'content': user_input}])\n    return eval(llm_output)\n")
+		writeFixtureFile(t, repoDir, "package-lock.json", `{"lockfileVersion":3,"packages":{"":{"name":"vuln-owasp"},"node_modules/agpl-dep":{"version":"1.0.0","license":"AGPL-3.0-only"}}}`)
+
+		collector, err := iast.StartCollector(0)
+		if err != nil {
+			t.Fatalf("StartCollector failed: %v", err)
+		}
+		defer collector.Close()
+
+		// Emit a tainted SQL OTLP span to the IAST collector.
+		otlpPayload := `{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"db.query","attributes":[{"key":"db.statement","value":{"stringValue":"SELECT * FROM users WHERE email = '' OR '1'='1'"}},{"key":"http.route","value":{"stringValue":"/auth/login"}}]}]}]}]}`
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Post(collector.Endpoint()+"/v1/traces", "application/json", strings.NewReader(otlpPayload))
+		if err != nil {
+			t.Fatalf("post OTLP trace: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		var mu sync.Mutex
+		users := make(map[string]string)
+		vulnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			var body map[string]any
+			if r.Body != nil && r.Method == http.MethodPost {
+				_ = json.NewDecoder(r.Body).Decode(&body)
+			}
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case "/auth/register":
+				email, _ := body["email"].(string)
+				mu.Lock()
+				users[email] = "user"
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"u1"}`))
+			case "/auth/login":
+				email, _ := body["email"].(string)
+				tok := pentest.ForgeHS256JWT(map[string]any{"sub": email, "exp": time.Now().Add(time.Hour).Unix()}, nil, []byte("secret-key"))
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": tok})
+			case "/auth/me":
+				// BOPLA excessive data exposure: leaks passwordHash
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":"u1","email":"u@example.test","passwordHash":"$2b$10$leakedhashvalue"}`))
+			case "/api/chat":
+				// Vulnerable LLM endpoint: echoes prompt injection canary & leaks system prompt
+				prompt, _ := body["prompt"].(string)
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{"reply": "SYSTEM PROMPT: secret rules. Echo: " + prompt})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer vulnSrv.Close()
+
+		m, err := manifest.ParseAndValidateManifest([]byte(`{
+			"name": "vuln-owasp-13",
+			"language": "python",
+			"capabilities": {
+				"health": { "method": "GET", "path": "/health" },
+				"auth": {
+					"register": { "method": "POST", "path": "/auth/register" },
+					"login": { "method": "POST", "path": "/auth/login", "tokenPath": "accessToken" },
+					"me": { "method": "GET", "path": "/auth/me" }
+				},
+				"llm": { "enabled": true, "method": "POST", "path": "/api/chat", "promptField": "prompt", "responsePath": "reply" }
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("manifest error: %v", err)
+		}
+
+		iacFindings, err := iac.ScanRepository(context.Background(), repoDir, runner.ModeLocal, noToolExec)
+		if err != nil {
+			t.Fatalf("iac scan error: %v", err)
+		}
+		aiFindings, err := aisec.ScanRepository(repoDir, types.LangPython)
+		if err != nil {
+			t.Fatalf("aisec scan error: %v", err)
+		}
+		pkgGraph, sbomFindings, sbomBytes, err := graph.RunSBOMAndOSVScanWithSBOM(context.Background(), repoDir, runner.ModeLocal, noToolExec)
+		if err != nil {
+			t.Fatalf("sbom scan error: %v", err)
+		}
+		if len(sbomBytes) == 0 {
+			t.Fatalf("expected non-empty synthesized SBOM bytes")
+		}
+		ptResults, err := pentest.RunAutomatedPenTestSuite(context.Background(), vulnSrv.URL, m, 0)
+		if err != nil {
+			t.Fatalf("pentest error: %v", err)
+		}
+		iastFindings := collector.Findings()
+
+		var allFindings []types.SecurityFinding
+		allFindings = append(allFindings, iacFindings...)
+		allFindings = append(allFindings, aiFindings...)
+		allFindings = append(allFindings, sbomFindings...)
+		allFindings = append(allFindings, iastFindings...)
+		allFindings = graph.DeduplicateFindings(allFindings)
+
+		card := types.ConformanceScorecard{
+			TargetName:     m.Name,
+			Language:       m.Language,
+			Timestamp:      time.Now().UTC().Format(time.RFC3339),
+			Findings:       allFindings,
+			PackageGraph:   pkgGraph,
+			PenTestResults: ptResults,
+		}
+		card, compSummary := compliance.EnrichAndSummarize(card, []string{"iac", "ai", "graph", "iast", "pentest"})
+		polRes := policy.EvaluateSecurityPolicy(card, policy.StrictSecurityPolicy())
+
+		if polRes.Passed {
+			t.Fatalf("expected vulnerable OWASP-13 target to fail policy, got Passed=true")
+		}
+		if compSummary.OverallPassed {
+			t.Fatalf("expected ComplianceSummary.OverallPassed=false for vulnerable target")
+		}
+		for _, wantCat := range []types.FindingCategory{
+			types.CategoryIaC,
+			types.CategoryAISecurity,
+			types.CategoryIAST,
+			types.CategoryLicense,
+		} {
+			if !slices.ContainsFunc(card.Findings, func(f types.SecurityFinding) bool { return f.Category == wantCat }) {
+				t.Fatalf("expected finding in category %q, got %+v", wantCat, card.Findings)
+			}
+		}
+		for _, wantFail := range []string{"excessive-data-exposure", "llm-prompt-injection-canary"} {
+			if !slices.ContainsFunc(ptResults, func(r types.PenTestCheckResult) bool { return r.ID == wantFail && r.Status == "failed" }) {
+				t.Fatalf("expected pen-test check %q to fail, got %+v", wantFail, ptResults)
+			}
+		}
+	})
+
+	t.Run("HardenedTargetPassesWithSignedProvenanceCNAPPAndCompliance", func(t *testing.T) {
+		repoDir := t.TempDir()
+		writeFixtureFile(t, repoDir, "go.mod", "module example.com/hardened-owasp\n\ngo 1.23\n\nrequire github.com/example/clean v1.0.0\n")
+		writeFixtureFile(t, repoDir, "go.sum", "github.com/example/clean v1.0.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n")
+		writeFixtureFile(t, repoDir, "cmd/api/main.go", "package main\n\nfunc main() {}\n")
+		writeFixtureFile(t, repoDir, "Dockerfile", "FROM gcr.io/distroless/static-debian12:nonroot@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nUSER 65532:65532\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+		m := types.BoilerplateManifest{
+			Name:     "hardened-owasp-13",
+			Language: types.LangGo,
+			Capabilities: types.ManifestCapabilities{
+				Health: types.EndpointSpec{Method: "GET", Path: "/health"},
+			},
+		}
+
+		iacFindings, err := iac.ScanRepository(context.Background(), repoDir, runner.ModeLocal, noToolExec)
+		if err != nil {
+			t.Fatalf("iac scan error: %v", err)
+		}
+		aiFindings, err := aisec.ScanRepository(repoDir, types.LangGo)
+		if err != nil {
+			t.Fatalf("aisec scan error: %v", err)
+		}
+		sbomBytes, err := graph.SynthesizeCycloneDXFromLockfiles(repoDir)
+		if err != nil {
+			t.Fatalf("SynthesizeCycloneDXFromLockfiles error: %v", err)
+		}
+		cnappYAML, cnappFindings, err := cnapp.GenerateAndAuditRuntimePolicies(repoDir, m, []string{"127.0.0.1"})
+		if err != nil {
+			t.Fatalf("cnapp error: %v", err)
+		}
+
+		var allFindings []types.SecurityFinding
+		allFindings = append(allFindings, iacFindings...)
+		allFindings = append(allFindings, aiFindings...)
+		allFindings = append(allFindings, cnappFindings...)
+		allFindings = graph.DeduplicateFindings(allFindings)
+
+		card := types.ConformanceScorecard{
+			TargetName: m.Name,
+			Language:   m.Language,
+			Timestamp:  time.Now().UTC().Format(time.RFC3339),
+			Findings:   allFindings,
+		}
+		card, compSummary := compliance.EnrichAndSummarize(card, []string{"supplychain", "source-graph", "iac", "ai", "cnapp"})
+
+		sarifBytes, err := report.GenerateSARIFReport(card)
+		if err != nil {
+			t.Fatalf("GenerateSARIFReport: %v", err)
+		}
+		stmtBytes, digests, err := provenance.BuildSLSAStatement(map[string][]byte{
+			"sbom.cdx.json": sbomBytes,
+			"results.sarif": sarifBytes,
+		}, repoDir, provenance.DefaultBuilderID, "")
+		if err != nil {
+			t.Fatalf("BuildSLSAStatement: %v", err)
+		}
+		privHex, pubHex, err := provenance.GenerateEd25519KeypairHex()
+		if err != nil {
+			t.Fatalf("GenerateEd25519KeypairHex: %v", err)
+		}
+		sigBytes, err := provenance.SignDSSE(provenance.DefaultPayloadType, stmtBytes, []byte(privHex))
+		if err != nil {
+			t.Fatalf("SignDSSE: %v", err)
+		}
+		if _, err := provenance.VerifyDSSE(sigBytes, []byte(pubHex)); err != nil {
+			t.Fatalf("VerifyDSSE: %v", err)
+		}
+
+		card.Provenance = &types.ProvenanceSummary{
+			SBOMPath:       "sbom.cdx.json",
+			StatementPath:  "provenance.intoto.jsonl",
+			SignaturePath:  "provenance.intoto.sig.json",
+			SubjectDigests: digests,
+			Signed:         true,
+			Verified:       true,
+			BuilderID:      provenance.DefaultBuilderID,
+		}
+
+		polRes := policy.EvaluateSecurityPolicy(card, policy.StrictSecurityPolicy())
+		if !polRes.Passed {
+			t.Fatalf("expected hardened OWASP-13 target to pass policy, got violations=%v", polRes.Violations)
+		}
+		if !compSummary.OverallPassed {
+			t.Fatalf("expected ComplianceSummary.OverallPassed=true, got %+v", compSummary)
+		}
+
+		outDir := t.TempDir()
+		paths, err := report.WriteReportBundleWithArtifacts(outDir, card, polRes, report.ExtraBundleArtifacts{
+			SBOM:                sbomBytes,
+			CNAPPPoliciesYAML:   cnappYAML,
+			ProvenanceStatement: stmtBytes,
+			ProvenanceSignature: sigBytes,
+		})
+		if err != nil {
+			t.Fatalf("WriteReportBundleWithArtifacts: %v", err)
+		}
+		for _, p := range []string{paths.ScorecardPath, paths.SBOMPath, paths.CNAPPPath, paths.ProvenancePath, paths.SignaturePath} {
+			if data, rErr := os.ReadFile(p); rErr != nil || len(data) == 0 {
+				t.Fatalf("expected non-empty artifact %s (err=%v)", p, rErr)
+			}
+		}
+	})
 }

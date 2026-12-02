@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/load"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/policy"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/provenance"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/runner"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/types"
 )
@@ -223,5 +225,100 @@ func TestLoadOpenAPIDoc_ContainmentAndSizeLimit(t *testing.T) {
 	gotHuge := loadOpenAPIDoc(context.Background(), targetDir, "", "/specs/huge.json")
 	if len(gotHuge) != 2*1024*1024 {
 		t.Fatalf("expected oversized local OpenAPI read bounded to %d bytes, got %d", 2*1024*1024, len(gotHuge))
+	}
+}
+
+func TestRunAllStaticOWASPStages_ProducesComplianceSBOMCNAPPAndSignedProvenance(t *testing.T) {
+	repo := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("go.mod", "module example.com/static-owasp\n\ngo 1.23\n\nrequire github.com/example/clean v1.0.0\n")
+	mustWrite("go.sum", "github.com/example/clean v1.0.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n")
+	mustWrite("cmd/api/main.go", "package main\n\nfunc main() {}\n")
+	mustWrite("Dockerfile", "FROM gcr.io/distroless/static-debian12:nonroot@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nUSER 65532:65532\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	privHex, pubHex, err := provenance.GenerateEd25519KeypairHex()
+	if err != nil {
+		t.Fatalf("GenerateEd25519KeypairHex: %v", err)
+	}
+	keyDir := t.TempDir()
+	privPath := filepath.Join(keyDir, "sign.key")
+	pubPath := filepath.Join(keyDir, "verify.pub")
+	if err := os.WriteFile(privPath, []byte(privHex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pubPath, []byte(pubHex), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := t.TempDir()
+	m := types.BoilerplateManifest{
+		Name:     "static-owasp",
+		Language: types.LangGo,
+		Capabilities: types.ManifestCapabilities{
+			Health: types.EndpointSpec{Method: "GET", Path: "/health"},
+		},
+	}
+
+	card, polRes, paths, err := runAuditPipeline(context.Background(), auditRunOptions{
+		TargetDir:     repo,
+		Manifest:      m,
+		Stages:        parseStages("supplychain,source-graph,leak-sast,iac,ai,cnapp"),
+		Mode:          runner.ModeLocal,
+		OutputDir:     outDir,
+		Policy:        policy.StrictSecurityPolicy(),
+		SignKeyPath:   privPath,
+		VerifyPubPath: pubPath,
+	})
+	if err != nil {
+		t.Fatalf("runAuditPipeline failed: %v", err)
+	}
+	if !polRes.Passed {
+		t.Fatalf("expected hardened static OWASP pipeline to pass, got violations=%v", polRes.Violations)
+	}
+	if card.Compliance == nil || len(card.Compliance.Controls) == 0 {
+		t.Fatalf("expected compliance summary populated on scorecard, got %+v", card.Compliance)
+	}
+	if card.Provenance == nil || !card.Provenance.Signed || !card.Provenance.Verified {
+		t.Fatalf("expected signed & verified provenance summary, got %+v", card.Provenance)
+	}
+
+	for _, p := range []string{
+		paths.ScorecardPath,
+		paths.ChecksumPath,
+		paths.SARIFPath,
+		paths.MermaidPath,
+		paths.HTMLPath,
+		paths.SBOMPath,
+		paths.CNAPPPath,
+		paths.ProvenancePath,
+		paths.SignaturePath,
+	} {
+		data, readErr := os.ReadFile(p)
+		if readErr != nil || len(data) == 0 {
+			t.Fatalf("expected non-empty bundle artifact %q (err=%v)", p, readErr)
+		}
+	}
+
+	sigBytes, err := os.ReadFile(paths.SignaturePath)
+	if err != nil {
+		t.Fatalf("read signature: %v", err)
+	}
+	if _, err := provenance.VerifyDSSE(sigBytes, []byte(pubHex)); err != nil {
+		t.Fatalf("VerifyDSSE on written signature failed: %v", err)
+	}
+
+	ports := parseExtraPorts("8080, 9090, bad, -1, 70000, 22")
+	if !slices.Equal(ports, []int{8080, 9090, 22}) {
+		t.Fatalf("parseExtraPorts unexpected: %v", ports)
 	}
 }
