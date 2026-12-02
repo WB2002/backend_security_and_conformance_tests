@@ -66,12 +66,21 @@ var toolRegistry = map[ToolName]toolSpec{
 	ToolBandit:       {LocalBinary: "bandit", DockerImage: "ghcr.io/pycqa/bandit/bandit@sha256:70c0d5de64db59de9b213348fc2bede3216c55fccb789386efe56440c384b29a", DefaultOffline: true, ReadOnlyRootFS: true},
 	ToolSobelow:      {LocalBinary: "sobelow"},
 	ToolYARA:         {LocalBinary: "yara", DockerImage: "blacktop/yara@sha256:10ec7fc0db0df35eeeb8c37163d07df7823c2d19886443f807a1859f5df5fee8", DefaultOffline: true, ReadOnlyRootFS: true},
-	ToolConftest:     {LocalBinary: "conftest", DockerImage: "openpolicyagent/conftest:v0.56.0", DefaultOffline: true, ReadOnlyRootFS: true},
-	ToolCosign:       {LocalBinary: "cosign", DockerImage: "gcr.io/projectsigstore/cosign:v2.4.1", ReadOnlyRootFS: true},
+	ToolConftest:     {LocalBinary: "conftest", DockerImage: "openpolicyagent/conftest:v0.56.0@sha256:9204b38318a7b4be4e49403d81a6c53ed81a99d0c3dd770a216a65edb9a412c7", DefaultOffline: true, ReadOnlyRootFS: true},
+	ToolCosign:       {LocalBinary: "cosign", DockerImage: "gcr.io/projectsigstore/cosign:v2.4.1@sha256:b03690aa52bfe94054187142fba24dc54137650682810633901767d8a3e15b31", ReadOnlyRootFS: true},
 }
 
 func PinnedToolImage(tool ToolName) string {
 	return toolRegistry[tool].DockerImage
+}
+
+// RegisteredTools returns all tool names registered in toolRegistry.
+func RegisteredTools() []ToolName {
+	tools := make([]ToolName, 0, len(toolRegistry))
+	for name := range toolRegistry {
+		tools = append(tools, name)
+	}
+	return tools
 }
 
 func CreateIsolatedWorkDir(prefix string) (parentDir string, outDir string, err error) {

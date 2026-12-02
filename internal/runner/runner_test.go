@@ -256,3 +256,28 @@ func TestOfflineStaticScannersDefaultNetworkNone(t *testing.T) {
 		}
 	}
 }
+
+func TestAllToolRegistryImagesAreDigestPinned(t *testing.T) {
+	registered := runner.RegisteredTools()
+	if len(registered) == 0 {
+		t.Fatalf("expected non-empty registered tools list")
+	}
+	for _, mustExist := range []runner.ToolName{runner.ToolConftest, runner.ToolCosign} {
+		if !slices.Contains(registered, mustExist) {
+			t.Fatalf("expected %s to be registered in toolRegistry", mustExist)
+		}
+		img := runner.PinnedToolImage(mustExist)
+		if !strings.Contains(img, "@sha256:") {
+			t.Fatalf("expected %s DockerImage to be digest-pinned with @sha256:, got %q", mustExist, img)
+		}
+	}
+	for _, tool := range registered {
+		img := runner.PinnedToolImage(tool)
+		if img == "" {
+			continue
+		}
+		if !strings.Contains(img, "@sha256:") || strings.Contains(img, ":latest") || strings.Contains(img, ":stable") {
+			t.Fatalf("expected every non-empty DockerImage in toolRegistry to be digest-pinned, tool=%s got %q", tool, img)
+		}
+	}
+}

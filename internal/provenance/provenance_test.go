@@ -160,7 +160,7 @@ func TestSLSAProvenanceAndEd25519DSSERoundTripAndTamperRejection(t *testing.T) {
 }
 
 func TestVerifyContainerCosign(t *testing.T) {
-	if got := runner.PinnedToolImage(runner.ToolCosign); got != "gcr.io/projectsigstore/cosign:v2.4.1" {
+	if got := runner.PinnedToolImage(runner.ToolCosign); !strings.HasPrefix(got, "gcr.io/projectsigstore/cosign:v2.4.1@sha256:") {
 		t.Fatalf("unexpected cosign pinned image: got %q", got)
 	}
 

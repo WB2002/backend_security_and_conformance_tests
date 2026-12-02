@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -313,12 +316,193 @@ func TestRunAllStaticOWASPStages_ProducesComplianceSBOMCNAPPAndSignedProvenance(
 	if err != nil {
 		t.Fatalf("read signature: %v", err)
 	}
-	if _, err := provenance.VerifyDSSE(sigBytes, []byte(pubHex)); err != nil {
+	verifiedStmt, err := provenance.VerifyDSSE(sigBytes, []byte(pubHex))
+	if err != nil {
 		t.Fatalf("VerifyDSSE on written signature failed: %v", err)
+	}
+
+	// Verify provenance.intoto.jsonl attests the EXACT on-disk scorecard.json (and bundle artifacts) byte-for-byte.
+	provBytes, err := os.ReadFile(paths.ProvenancePath)
+	if err != nil {
+		t.Fatalf("read provenance: %v", err)
+	}
+	if string(verifiedStmt) != string(provBytes) {
+		t.Fatalf("DSSE verified payload does not match on-disk provenance.intoto.jsonl")
+	}
+	var stmt struct {
+		Subject []struct {
+			Name   string            `json:"name"`
+			Digest map[string]string `json:"digest"`
+		} `json:"subject"`
+	}
+	if err := json.Unmarshal(provBytes, &stmt); err != nil {
+		t.Fatalf("unmarshal provenance statement: %v", err)
+	}
+	subjByName := make(map[string]string, len(stmt.Subject))
+	for _, s := range stmt.Subject {
+		subjByName[s.Name] = s.Digest["sha256"]
+	}
+	for name, diskPath := range map[string]string{
+		"scorecard.json":              paths.ScorecardPath,
+		"results.sarif":               paths.SARIFPath,
+		"sbom.cdx.json":               paths.SBOMPath,
+		"cnapp-runtime-policies.yaml": paths.CNAPPPath,
+	} {
+		diskBytes, rErr := os.ReadFile(diskPath)
+		if rErr != nil {
+			t.Fatalf("read on-disk %s: %v", name, rErr)
+		}
+		sum := sha256.Sum256(diskBytes)
+		wantHex := hex.EncodeToString(sum[:])
+		if gotHex := subjByName[name]; gotHex != wantHex {
+			t.Fatalf("provenance digest mismatch for %s: got %q, want on-disk sha256 %q", name, gotHex, wantHex)
+		}
 	}
 
 	ports := parseExtraPorts("8080, 9090, bad, -1, 70000, 22")
 	if !slices.Equal(ports, []int{8080, 9090, 22}) {
 		t.Fatalf("parseExtraPorts unexpected: %v", ports)
+	}
+}
+
+func TestRunAuditPipeline_WaiversProvenanceAndComplianceStageOrdering(t *testing.T) {
+	controlStatus := func(card types.ConformanceScorecard, fw, id string) string {
+		if card.Compliance == nil {
+			return ""
+		}
+		for _, c := range card.Compliance.Controls {
+			if c.Framework == fw && c.ControlID == id {
+				return c.Status
+			}
+		}
+		return ""
+	}
+
+	repo := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Intentional IaC finding (root USER / floating tag) that we will waive.
+	mustWrite("go.mod", "module example.com/waiver-compliance\n\ngo 1.23\n")
+	mustWrite("Dockerfile", "FROM alpine:latest\nUSER root\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	m := types.BoilerplateManifest{
+		Name:     "waiver-compliance",
+		Language: types.LangGo,
+		Capabilities: types.ManifestCapabilities{
+			Health: types.EndpointSpec{Method: "GET", Path: "/health"},
+		},
+	}
+
+	// 1. First run without waivers to collect the exact IaC finding IDs.
+	unwaivedCard, _, _, err := runAuditPipeline(context.Background(), auditRunOptions{
+		TargetDir: repo,
+		Manifest:  m,
+		Stages:    parseStages("supplychain,ai,iac"),
+		Mode:      runner.ModeLocal,
+		OutputDir: t.TempDir(),
+		Policy:    policy.StrictSecurityPolicy(),
+	})
+	if err != nil {
+		t.Fatalf("unwaived runAuditPipeline failed: %v", err)
+	}
+	if len(unwaivedCard.Findings) == 0 {
+		t.Fatalf("expected at least one IaC finding on unhardened Dockerfile")
+	}
+	if got := controlStatus(unwaivedCard, "OWASP-DevSecOps", "DSO-05"); got != "fail" {
+		t.Fatalf("expected DSO-05=fail before waivers, got %q", got)
+	}
+
+	// 2. Waive all findings and re-run with stages="supplychain,ai,iac".
+	waivers := types.WaiverFile{}
+	future := time.Now().UTC().Add(48 * time.Hour).Format(time.RFC3339)
+	for _, f := range unwaivedCard.Findings {
+		waivers.Waivers = append(waivers.Waivers, types.SecurityWaiver{
+			FindingID:     f.ID,
+			Justification: "accepted temporary risk for test",
+			ApprovedBy:    "sec-lead@example.com",
+			ExpiresAt:     future,
+		})
+	}
+
+	waivedCard, waivedPol, _, err := runAuditPipeline(context.Background(), auditRunOptions{
+		TargetDir:  repo,
+		Manifest:   m,
+		Stages:     parseStages("supplychain,ai,iac"),
+		Mode:       runner.ModeLocal,
+		OutputDir:  t.TempDir(),
+		Policy:     policy.StrictSecurityPolicy(),
+		Waivers:    waivers,
+		HasWaivers: true,
+	})
+	if err != nil {
+		t.Fatalf("waived runAuditPipeline failed: %v", err)
+	}
+	if !waivedPol.Passed {
+		t.Fatalf("expected waived run to pass policy, got violations=%v", waivedPol.Violations)
+	}
+	if got := controlStatus(waivedCard, "OWASP-DevSecOps", "DSO-05"); got != "pass" {
+		t.Fatalf("expected waived IaC finding not to fail DSO-05, got %q", got)
+	}
+	if got := controlStatus(waivedCard, "OWASP-DevSecOps", "DSO-12"); got != "pass" {
+		t.Fatalf("expected CLI stage 'supplychain' to mark DSO-12=pass, got %q", got)
+	}
+	if got := controlStatus(waivedCard, "OWASP-DevSecOps", "DSO-13"); got != "pass" {
+		t.Fatalf("expected CLI stage 'ai' to mark DSO-13=pass, got %q", got)
+	}
+
+	// 3. Mismatched signing/verification keys must fail DSO-12, A08:2021, and SLSA-BUILD-L2.
+	privHex1, _, err := provenance.GenerateEd25519KeypairHex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pubHex2, err := provenance.GenerateEd25519KeypairHex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDir := t.TempDir()
+	privPath := filepath.Join(keyDir, "sign1.key")
+	wrongPubPath := filepath.Join(keyDir, "verify2.pub")
+	if err := os.WriteFile(privPath, []byte(privHex1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wrongPubPath, []byte(pubHex2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	badProvCard, badProvPol, _, err := runAuditPipeline(context.Background(), auditRunOptions{
+		TargetDir:     repo,
+		Manifest:      m,
+		Stages:        parseStages("supplychain,ai,iac"),
+		Mode:          runner.ModeLocal,
+		OutputDir:     t.TempDir(),
+		Policy:        policy.StrictSecurityPolicy(),
+		Waivers:       waivers,
+		HasWaivers:    true,
+		SignKeyPath:   privPath,
+		VerifyPubPath: wrongPubPath,
+	})
+	if err != nil {
+		t.Fatalf("bad provenance runAuditPipeline failed: %v", err)
+	}
+	if badProvPol.Passed {
+		t.Fatalf("expected mismatched provenance verification to fail policy")
+	}
+	for _, tc := range []struct{ fw, id string }{
+		{"OWASP-DevSecOps", "DSO-12"},
+		{"OWASP-Top10-2021", "A08:2021"},
+		{"SLSA-1.0", "SLSA-BUILD-L2"},
+	} {
+		if got := controlStatus(badProvCard, tc.fw, tc.id); got != "fail" {
+			t.Errorf("expected unverified signed provenance to fail %s:%s, got %q", tc.fw, tc.id, got)
+		}
 	}
 }

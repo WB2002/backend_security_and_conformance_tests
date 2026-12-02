@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -730,7 +729,7 @@ func runAuditPipeline(ctx context.Context, opts auditRunOptions) (types.Conforma
 		}
 	}
 
-	// Deduplicate SCA findings and enrich with OWASP/ASVS/SLSA/LLM compliance mapping prior to waiver & policy gates.
+	// Deduplicate SCA findings and pre-enrich with OWASP/ASVS/SLSA/LLM tags prior to waiver evaluation.
 	card.Findings = graph.DeduplicateFindings(card.Findings)
 	card, _ = compliance.EnrichAndSummarize(card, opts.Stages)
 
@@ -742,29 +741,24 @@ func runAuditPipeline(ctx context.Context, opts auditRunOptions) (types.Conforma
 		waiverWarnings = policy.CheckExpiringWaivers(opts.Waivers, now, opts.Policy.WaiverExpiryWarningDays)
 	}
 
-	// Build SLSA v1.0 provenance statement + optional Ed25519 DSSE signature & verification.
-	var stmtBytes []byte
-	var sigBytes []byte
-	subjects := make(map[string][]byte)
+	// Prepare non-circular provenance metadata and validate signing/verification keys before writing scorecard.json.
+	immutableSubjects := make(map[string][]byte)
 	if sarifBytes, sarifErr := report.GenerateSARIFReport(card); sarifErr == nil && len(sarifBytes) > 0 {
-		subjects["results.sarif"] = sarifBytes
+		immutableSubjects["results.sarif"] = sarifBytes
 	}
 	if len(sbomBytes) > 0 {
-		subjects["sbom.cdx.json"] = sbomBytes
+		immutableSubjects["sbom.cdx.json"] = sbomBytes
 	}
 	if len(cnappYAML) > 0 {
-		subjects["cnapp-runtime-policies.yaml"] = cnappYAML
-	}
-	if scPreview, scErr := json.Marshal(card); scErr == nil && len(scPreview) > 0 {
-		subjects["scorecard.json"] = scPreview
+		immutableSubjects["cnapp-runtime-policies.yaml"] = cnappYAML
 	}
 
-	if len(subjects) > 0 {
-		builtStmt, digests, provErr := provenance.BuildSLSAStatement(subjects, opts.TargetDir, provenance.DefaultBuilderID, opts.ImageRef)
+	var privKey []byte
+	if len(immutableSubjects) > 0 {
+		preStmt, digests, provErr := provenance.BuildSLSAStatement(immutableSubjects, opts.TargetDir, provenance.DefaultBuilderID, opts.ImageRef)
 		if provErr != nil {
 			stageErrors = append(stageErrors, fmt.Sprintf("SLSA provenance build error: %v", provErr))
 		} else {
-			stmtBytes = builtStmt
 			provSummary := &types.ProvenanceSummary{
 				StatementPath:  "provenance.intoto.jsonl",
 				SubjectDigests: digests,
@@ -774,22 +768,22 @@ func runAuditPipeline(ctx context.Context, opts auditRunOptions) (types.Conforma
 				provSummary.SBOMPath = "sbom.cdx.json"
 			}
 			if strings.TrimSpace(opts.SignKeyPath) != "" {
-				privKey, kErr := readKeyFileCapped(opts.SignKeyPath, maxOpenAPIDocBytes)
+				loadedPriv, kErr := readKeyFileCapped(opts.SignKeyPath, maxOpenAPIDocBytes)
 				if kErr != nil {
 					stageErrors = append(stageErrors, fmt.Sprintf("Read signing key %s: %v", opts.SignKeyPath, kErr))
 				} else {
-					signedEnv, sErr := provenance.SignDSSE(provenance.DefaultPayloadType, stmtBytes, privKey)
+					privKey = loadedPriv
+					preSig, sErr := provenance.SignDSSE(provenance.DefaultPayloadType, preStmt, privKey)
 					if sErr != nil {
 						stageErrors = append(stageErrors, fmt.Sprintf("DSSE signing failed: %v", sErr))
 					} else {
-						sigBytes = signedEnv
 						provSummary.Signed = true
 						provSummary.SignaturePath = "provenance.intoto.sig.json"
 						if strings.TrimSpace(opts.VerifyPubPath) != "" {
 							pubKey, pErr := readKeyFileCapped(opts.VerifyPubPath, maxOpenAPIDocBytes)
 							if pErr != nil {
 								stageErrors = append(stageErrors, fmt.Sprintf("Read verify public key %s: %v", opts.VerifyPubPath, pErr))
-							} else if _, vErr := provenance.VerifyDSSE(sigBytes, pubKey); vErr != nil {
+							} else if _, vErr := provenance.VerifyDSSE(preSig, pubKey); vErr != nil {
 								stageErrors = append(stageErrors, fmt.Sprintf("DSSE verification failed: %v", vErr))
 							} else {
 								provSummary.Verified = true
@@ -803,6 +797,10 @@ func runAuditPipeline(ctx context.Context, opts auditRunOptions) (types.Conforma
 			card.Provenance = provSummary
 		}
 	}
+
+	// Re-summarize compliance posture AFTER waivers and provenance verification so waived findings
+	// are not counted as failing and unverified signed provenance fails DSO-12/A08:2021/SLSA-BUILD-L2.
+	card, _ = compliance.EnrichAndSummarize(card, opts.Stages)
 
 	polRes := policy.EvaluateSecurityPolicy(card, opts.Policy)
 	if len(waiverWarnings) > 0 {
@@ -818,10 +816,8 @@ func runAuditPipeline(ctx context.Context, opts auditRunOptions) (types.Conforma
 	}
 
 	extra := report.ExtraBundleArtifacts{
-		SBOM:                sbomBytes,
-		CNAPPPoliciesYAML:   cnappYAML,
-		ProvenanceStatement: stmtBytes,
-		ProvenanceSignature: sigBytes,
+		SBOM:              sbomBytes,
+		CNAPPPoliciesYAML: cnappYAML,
 	}
 
 	targetOutDir := filepath.Join(opts.OutputDir, card.TargetName)
@@ -846,6 +842,47 @@ func runAuditPipeline(ctx context.Context, opts auditRunOptions) (types.Conforma
 		if regoErr != nil || len(regoDenies) > 0 || len(regoWarnings) > 0 {
 			paths, err = report.WriteReportBundleWithArtifacts(targetOutDir, card, polRes, extra)
 			if err != nil {
+				return card, polRes, paths, err
+			}
+		}
+	}
+
+	// Build and write SLSA v1.0 provenance (and optional Ed25519 DSSE signature) over the exact
+	// final on-disk bundle bytes so scorecard.json digest matches byte-for-byte.
+	finalSubjects := make(map[string][]byte)
+	if scOnDisk, readErr := os.ReadFile(paths.ScorecardPath); readErr == nil && len(scOnDisk) > 0 {
+		finalSubjects["scorecard.json"] = scOnDisk
+	}
+	if sarifOnDisk, readErr := os.ReadFile(paths.SARIFPath); readErr == nil && len(sarifOnDisk) > 0 {
+		finalSubjects["results.sarif"] = sarifOnDisk
+	}
+	if paths.SBOMPath != "" {
+		if sbomOnDisk, readErr := os.ReadFile(paths.SBOMPath); readErr == nil && len(sbomOnDisk) > 0 {
+			finalSubjects["sbom.cdx.json"] = sbomOnDisk
+		}
+	}
+	if paths.CNAPPPath != "" {
+		if cnappOnDisk, readErr := os.ReadFile(paths.CNAPPPath); readErr == nil && len(cnappOnDisk) > 0 {
+			finalSubjects["cnapp-runtime-policies.yaml"] = cnappOnDisk
+		}
+	}
+
+	if len(finalSubjects) > 0 {
+		stmtBytes, _, provErr := provenance.BuildSLSAStatement(finalSubjects, opts.TargetDir, provenance.DefaultBuilderID, opts.ImageRef)
+		if provErr != nil {
+			return card, polRes, paths, fmt.Errorf("build final SLSA provenance: %w", provErr)
+		}
+		paths.ProvenancePath = filepath.Join(targetOutDir, "provenance.intoto.jsonl")
+		if err := os.WriteFile(paths.ProvenancePath, stmtBytes, 0o644); err != nil {
+			return card, polRes, paths, err
+		}
+		if len(privKey) > 0 && card.Provenance != nil && card.Provenance.Signed {
+			sigBytes, sErr := provenance.SignDSSE(provenance.DefaultPayloadType, stmtBytes, privKey)
+			if sErr != nil {
+				return card, polRes, paths, fmt.Errorf("sign final SLSA provenance: %w", sErr)
+			}
+			paths.SignaturePath = filepath.Join(targetOutDir, "provenance.intoto.sig.json")
+			if err := os.WriteFile(paths.SignaturePath, sigBytes, 0o644); err != nil {
 				return card, polRes, paths, err
 			}
 		}

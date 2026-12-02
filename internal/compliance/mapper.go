@@ -562,6 +562,18 @@ func EnrichAndSummarize(card types.ConformanceScorecard, stages []string) (types
 	for _, s := range stages {
 		if norm := strings.ToLower(strings.TrimSpace(s)); norm != "" {
 			executed[norm] = true
+			switch norm {
+			case "supplychain":
+				executed["supply-chain"] = true
+			case "ai":
+				executed["ai-security"] = true
+			case "container":
+				executed["iac"] = true
+			case "continuous":
+				executed["graph"] = true
+				executed["sca"] = true
+				executed["sbom"] = true
+			}
 		}
 	}
 
