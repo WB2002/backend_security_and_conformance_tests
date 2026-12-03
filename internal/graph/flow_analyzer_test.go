@@ -516,3 +516,88 @@ func Register(mux *http.ServeMux) {
 		}
 	}
 }
+
+func TestMethodAwareShadowAndGhostRoutes(t *testing.T) {
+	files := map[string]string{
+		"src/controllers/orders.ts": `
+import express from 'express';
+const router = express.Router();
+router.get('/orders/:id', (req, res) => res.json({}));
+router.delete('/orders/:id', (req, res) => res.status(204).end());
+export default router;
+`,
+	}
+	openAPI := []byte(`{
+  "openapi": "3.0.0",
+  "paths": {
+    "/orders/{id}": { "get": {} },
+    "/legacy/import": { "post": {} }
+  }
+}`)
+
+	g, findings := graph.AnalyzeArchitectureAndRouteFlows("", files, types.DependencyGraph{}, nil, openAPI)
+
+	var foundShadowDelete, foundGhostPost bool
+	for _, rf := range g.RouteFindings {
+		if rf.Kind == "shadow-route" && rf.Method == "GET" && rf.Path == "/orders/:id" {
+			t.Fatalf("did not expect shadow-route for documented GET /orders/:id, got %+v", rf)
+		}
+		if rf.Kind == "shadow-route" && rf.Method == "DELETE" && rf.Path == "/orders/:id" {
+			foundShadowDelete = true
+		}
+		if rf.Kind == "ghost-route" && rf.Method == "POST" && rf.Path == "/legacy/import" {
+			foundGhostPost = true
+		}
+	}
+	if !foundShadowDelete {
+		t.Fatalf("expected shadow-route for DELETE /orders/:id, got %+v", g.RouteFindings)
+	}
+	if !foundGhostPost {
+		t.Fatalf("expected ghost-route for POST /legacy/import, got %+v", g.RouteFindings)
+	}
+
+	var foundGhostFinding bool
+	for _, f := range findings {
+		if f.Category == types.CategoryArchitecture && f.Endpoint == "POST /legacy/import" {
+			foundGhostFinding = true
+		}
+	}
+	if !foundGhostFinding {
+		t.Fatalf("expected CategoryArchitecture SecurityFinding for ghost route POST /legacy/import, got %+v", findings)
+	}
+
+	// Review Focus #5: 0 statically extracted source routes must suppress ghost-route findings.
+	noRouteFiles := map[string]string{
+		"src/service.ts": `export const compute = (x: number) => x + 1;`,
+	}
+	gZero, findingsZero := graph.AnalyzeArchitectureAndRouteFlows("", noRouteFiles, types.DependencyGraph{}, nil, openAPI)
+	for _, rf := range gZero.RouteFindings {
+		if rf.Kind == "ghost-route" {
+			t.Fatalf("expected 0 ghost-route findings when 0 source routes extracted, got %+v", gZero.RouteFindings)
+		}
+	}
+	for _, f := range findingsZero {
+		if f.Category == types.CategoryArchitecture && len(f.ID) >= 11 && f.ID[:11] == "route-ghost" {
+			t.Fatalf("expected 0 ghost-route SecurityFindings when 0 source routes extracted, got %+v", findingsZero)
+		}
+	}
+
+	// Wildcard ANY handler in source (http.ServeMux.HandleFunc("/items", h)) matches OpenAPI GET/POST /items
+	// without emitting false shadow-route or ghost-route findings.
+	anyFiles := map[string]string{
+		"internal/http/items.go": `
+package http
+import "net/http"
+func Register(mux *http.ServeMux) {
+	mux.HandleFunc("/items", handleItems)
+}
+`,
+	}
+	anyOpenAPI := []byte(`{"openapi":"3.0.0","paths":{"/items":{"get":{},"post":{}}}}`)
+	gAny, _ := graph.AnalyzeArchitectureAndRouteFlows("", anyFiles, types.DependencyGraph{}, nil, anyOpenAPI)
+	for _, rf := range gAny.RouteFindings {
+		if rf.Kind == "shadow-route" || rf.Kind == "ghost-route" {
+			t.Fatalf("did not expect shadow/ghost finding for ANY route matching OpenAPI /items, got %+v", gAny.RouteFindings)
+		}
+	}
+}

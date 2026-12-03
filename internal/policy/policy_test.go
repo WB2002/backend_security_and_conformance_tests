@@ -619,3 +619,66 @@ func TestRunOptionalRegoPolicies(t *testing.T) {
 		t.Fatalf("expected error containing exit code and stderr when conftest exits 1 with empty stdout, got: %v", err)
 	}
 }
+
+func TestEvaluateSecurityPolicy_CoverageSkipsGhostRoutesAndAbuse(t *testing.T) {
+	pol := policy.StrictSecurityPolicy()
+
+	// 1. Review Focus #1: Static-only run (DynamicStagesRun=false) with 0% verified ops and undeclared skips MUST pass.
+	staticCard := types.ConformanceScorecard{
+		PenTestResults: []types.PenTestCheckResult{
+			{ID: "graphql-introspection-batch-depth", Name: "GraphQL", Status: "skipped", Severity: types.SeverityMedium, DeclaredCapability: false},
+		},
+		Coverage: &types.CoverageSummary{
+			DynamicStagesRun:      false,
+			InventoriedOperations: 8,
+			VerifiedOperations:    0,
+			OperationCoverage:     0.0,
+			PenTestSkipped:        1,
+			SkippedChecks: []types.SkippedCheckSummary{
+				{ID: "graphql-introspection-batch-depth", Name: "GraphQL", Reason: "GraphQL not enabled", DeclaredCapability: false},
+			},
+		},
+	}
+	if res := policy.EvaluateSecurityPolicy(staticCard, pol); !res.Passed {
+		t.Fatalf("expected static-only scorecard with undeclared skip to pass, got %v", res.Violations)
+	}
+
+	// 2. Dynamic run with declared-capability skip, ghost-route, low operation coverage, and abuse failure MUST fail all 4 gates.
+	failCard := types.ConformanceScorecard{
+		SourceGraph: types.DependencyGraph{
+			RouteFindings: []types.RouteGuardFinding{
+				{ID: "route-ghost-1", Kind: "ghost-route", Method: "DELETE", Path: "/v1/legacy", Severity: types.SeverityMedium},
+			},
+		},
+		PenTestResults: []types.PenTestCheckResult{
+			{ID: "auth-refresh-token-replay", Name: "Refresh Replay", Status: "skipped", Severity: types.SeverityHigh, Details: "404 on refresh", DeclaredCapability: true},
+		},
+		AbuseResults: []types.PenTestCheckResult{
+			{ID: "abuse-oversized-body-limit", Name: "Oversized Body", Status: "failed", Severity: types.SeverityHigh, CWE: "CWE-770", OWASP: "API4:2023"},
+		},
+		Coverage: &types.CoverageSummary{
+			DynamicStagesRun:      true,
+			InventoriedOperations: 10,
+			VerifiedOperations:    5,
+			OperationCoverage:     0.50,
+			UnverifiedOperations:  []string{"GET /v1/reports"},
+			SkippedChecks: []types.SkippedCheckSummary{
+				{ID: "auth-refresh-token-replay", Name: "Refresh Replay", Reason: "404 on refresh", DeclaredCapability: true},
+			},
+		},
+	}
+	res := policy.EvaluateSecurityPolicy(failCard, pol)
+	if res.Passed {
+		t.Fatalf("expected policy failure, got Passed=true")
+	}
+	for _, wantSub := range []string{
+		"ghost route",
+		"declared capability check \"auth-refresh-token-replay\" was skipped",
+		"operation verification coverage 50.0% (5/10) is below minimum 80.0%",
+		"abuse-suite failures (1) exceed maximum allowed (0)",
+	} {
+		if !slices.ContainsFunc(res.Violations, func(v string) bool { return strings.Contains(v, wantSub) }) {
+			t.Errorf("expected violation containing %q, got %v", wantSub, res.Violations)
+		}
+	}
+}

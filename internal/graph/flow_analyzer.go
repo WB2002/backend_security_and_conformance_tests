@@ -1,8 +1,6 @@
 package graph
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"path"
@@ -12,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/inventory"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/types"
 )
 
@@ -362,16 +361,6 @@ func isPublicRoute(routePath string, arch *types.ArchitectureRules) bool {
 	return isPublicRoutePath(routePath, pub)
 }
 
-func hasGuardMarker(content string, markers []string) bool {
-	lower := strings.ToLower(content)
-	for _, m := range markers {
-		if strings.Contains(lower, m) {
-			return true
-		}
-	}
-	return false
-}
-
 var (
 	authGuardMarkers = []string{
 		"useguards", "authguard", "jwtauthguard", "requireauth", "authenticate",
@@ -387,43 +376,14 @@ var (
 	}
 )
 
-func parseOpenAPIPaths(doc []byte) map[string]bool {
-	trimmed := bytes.TrimSpace(doc)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	var parsed struct {
-		Paths map[string]any `json:"paths"`
-	}
-	if err := json.Unmarshal(trimmed, &parsed); err == nil && len(parsed.Paths) > 0 {
-		out := make(map[string]bool, len(parsed.Paths))
-		for p := range parsed.Paths {
-			out[canonicalRouteTemplate(p)] = true
-		}
-		return out
-	}
-	// Minimal YAML fallback for `paths:` keys starting with `/`
-	out := make(map[string]bool)
-	inPaths := false
-	for _, line := range strings.Split(string(trimmed), "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		if indent == 0 {
-			inPaths = strings.HasPrefix(t, "paths:")
-			continue
-		}
-		if inPaths && indent == 2 && strings.HasPrefix(t, "/") && strings.HasSuffix(t, ":") {
-			p := strings.TrimSuffix(t, ":")
-			out[canonicalRouteTemplate(p)] = true
+func hasGuardMarker(content string, markers []string) bool {
+	lower := strings.ToLower(content)
+	for _, m := range markers {
+		if strings.Contains(lower, m) {
+			return true
 		}
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return false
 }
 
 func isValidatorOrSanitizerNode(filePath, content string) bool {
@@ -480,7 +440,7 @@ func findUnvalidatedRouteToSinkPath(
 	return nil, nil
 }
 
-func buildRouteSinkSteps(r discoveredRoute, flowPath []string, sinks []string) []types.CodeFlowStep {
+func buildRouteSinkSteps(r inventory.SourceRoute, flowPath []string, sinks []string) []types.CodeFlowStep {
 	steps := make([]types.CodeFlowStep, 0, len(flowPath))
 	for idx, mod := range flowPath {
 		step := types.CodeFlowStep{FilePath: mod, Line: 1}
@@ -584,8 +544,18 @@ func AnalyzeArchitectureAndRouteFlows(
 		}
 	}
 
-	// 2. Extract routes and evaluate guards, shadow routes, and Route -> Sink CodeFlows
-	openAPIPaths := parseOpenAPIPaths(openAPIDoc)
+	// 2. Extract routes and evaluate guards, method-aware shadow/ghost routes, and Route -> Sink CodeFlows
+	openAPIOps, parseErr := inventory.ParseOpenAPIOperations(openAPIDoc, types.BoilerplateManifest{})
+	if parseErr != nil {
+		openAPIOps = nil
+	}
+	openAPIOpKeys := make(map[string]bool, len(openAPIOps))
+	openAPIPathHasOps := make(map[string]bool, len(openAPIOps))
+	for _, op := range openAPIOps {
+		openAPIOpKeys[inventory.OperationKey(op.Method, op.PathTemplate)] = true
+		openAPIPathHasOps[op.PathTemplate] = true
+	}
+
 	nodeByID := make(map[string]types.GraphNode, len(srcGraph.Nodes))
 	for _, n := range srcGraph.Nodes {
 		nodeByID[n.ID] = n
@@ -600,35 +570,37 @@ func AnalyzeArchitectureAndRouteFlows(
 	requireAuth := arch == nil || arch.RequireAuthOnNonPublic
 	requireRateLimit := arch != nil && arch.RequireRateLimitOnNonPublic
 	requireValidation := arch != nil && arch.RequireValidationOnMutating
+	archManifest := types.BoilerplateManifest{Architecture: arch}
 
 	routeFindingIdx := 0
 	flowFindingIdx := 0
-	var sourceRoutes []discoveredRoute
-	sourceRouteMethodPath := make(map[string]bool)
+	totalExtractedSourceRoutes := 0
+	sourceOpKeys := make(map[string]bool)
 	sourceAnyPaths := make(map[string]bool)
 
 	for _, filePath := range sortedPaths {
 		content := normFiles[filePath]
-		routes := extractRoutesFromFile(filePath, content)
+		routes := inventory.ExtractRoutesFromFile(filePath, content)
 		if len(routes) == 0 {
 			continue
 		}
+		totalExtractedSourceRoutes += len(routes)
 
 		hasAuth := hasGuardMarker(content, authGuardMarkers)
 		hasRateLimit := hasGuardMarker(content, rateLimitMarkers)
 		hasValidation := hasGuardMarker(content, validationMarkers)
 
 		for _, r := range routes {
-			sourceRoutes = append(sourceRoutes, r)
-			canon := canonicalRouteTemplate(r.Path)
+			canonPath := inventory.CanonicalPathTemplate(r.Path)
+			opKey := inventory.OperationKey(r.Method, canonPath)
 			if r.Method == "ANY" {
-				sourceAnyPaths[canon] = true
+				sourceAnyPaths[canonPath] = true
 			} else {
-				sourceRouteMethodPath[r.Method+" "+canon] = true
+				sourceOpKeys[opKey] = true
 			}
 
 			// Unprotected route check
-			if !isPublicRoute(r.Path, arch) {
+			if !inventory.IsPublicOperation(r.Method, r.Path, archManifest) {
 				var missing []string
 				if requireAuth && !hasAuth {
 					missing = append(missing, "auth")
@@ -667,30 +639,36 @@ func AnalyzeArchitectureAndRouteFlows(
 				}
 			}
 
-			// Shadow route check
-			if len(openAPIPaths) > 0 && !openAPIPaths[canon] {
-				routeFindingIdx++
-				id := fmt.Sprintf("route-shadow-%d", routeFindingIdx)
-				srcGraph.RouteFindings = append(srcGraph.RouteFindings, types.RouteGuardFinding{
-					ID:       id,
-					Method:   r.Method,
-					Path:     r.Path,
-					FilePath: r.FilePath,
-					Line:     r.Line,
-					Kind:     "shadow-route",
-					Severity: types.SeverityMedium,
-				})
-				findings = append(findings, types.SecurityFinding{
-					ID:          id,
-					Category:    types.CategoryArchitecture,
-					Tool:        "route-flow-analyzer",
-					Severity:    types.SeverityMedium,
-					Title:       fmt.Sprintf("Shadow route %s %s absent from OpenAPI spec", r.Method, r.Path),
-					Description: fmt.Sprintf("Route %s %s declared in %s is not documented in OpenAPI paths", r.Method, r.Path, r.FilePath),
-					FilePath:    r.FilePath,
-					Line:        r.Line,
-					Endpoint:    r.Method + " " + r.Path,
-				})
+			// Method-aware shadow route check
+			if len(openAPIOps) > 0 {
+				documented := openAPIOpKeys[opKey]
+				if r.Method == "ANY" {
+					documented = openAPIPathHasOps[canonPath]
+				}
+				if !documented {
+					routeFindingIdx++
+					id := fmt.Sprintf("route-shadow-%d", routeFindingIdx)
+					srcGraph.RouteFindings = append(srcGraph.RouteFindings, types.RouteGuardFinding{
+						ID:       id,
+						Method:   r.Method,
+						Path:     r.Path,
+						FilePath: r.FilePath,
+						Line:     r.Line,
+						Kind:     "shadow-route",
+						Severity: types.SeverityMedium,
+					})
+					findings = append(findings, types.SecurityFinding{
+						ID:          id,
+						Category:    types.CategoryArchitecture,
+						Tool:        "route-flow-analyzer",
+						Severity:    types.SeverityMedium,
+						Title:       fmt.Sprintf("Shadow route %s %s absent from OpenAPI spec", r.Method, r.Path),
+						Description: fmt.Sprintf("Route %s %s declared in %s is not documented in OpenAPI operations", r.Method, r.Path, r.FilePath),
+						FilePath:    r.FilePath,
+						Line:        r.Line,
+						Endpoint:    r.Method + " " + r.Path,
+					})
+				}
 			}
 
 			// Route -> Service -> Sink CodeFlow check
@@ -716,12 +694,12 @@ func AnalyzeArchitectureAndRouteFlows(
 		}
 	}
 
-	// 3. Ghost route check: OpenAPI operations missing from extracted non-empty source routes.
-	// Suppressed when len(sourceRoutes) == 0; ANY /path source routes match all methods on /path.
-	if len(sourceRoutes) > 0 && len(openAPIDoc) > 0 {
-		openAPIOps := parseOpenAPIOperations(openAPIDoc)
+	// Ghost route check: OpenAPI operations missing from statically extracted source routes
+	// Suppressed when 0 source routes were extracted (e.g., macro/dynamic routers).
+	if len(openAPIOps) > 0 && totalExtractedSourceRoutes > 0 {
 		for _, op := range openAPIOps {
-			if sourceAnyPaths[op.CanonicalPath] || sourceRouteMethodPath[op.Method+" "+op.CanonicalPath] {
+			opKey := inventory.OperationKey(op.Method, op.PathTemplate)
+			if sourceOpKeys[opKey] || sourceAnyPaths[op.PathTemplate] {
 				continue
 			}
 			routeFindingIdx++
@@ -729,7 +707,7 @@ func AnalyzeArchitectureAndRouteFlows(
 			srcGraph.RouteFindings = append(srcGraph.RouteFindings, types.RouteGuardFinding{
 				ID:       id,
 				Method:   op.Method,
-				Path:     op.Path,
+				Path:     op.PathTemplate,
 				Kind:     "ghost-route",
 				Severity: types.SeverityMedium,
 			})
@@ -738,9 +716,9 @@ func AnalyzeArchitectureAndRouteFlows(
 				Category:    types.CategoryArchitecture,
 				Tool:        "route-flow-analyzer",
 				Severity:    types.SeverityMedium,
-				Title:       fmt.Sprintf("Ghost route %s %s documented in OpenAPI but missing from source", op.Method, op.Path),
-				Description: fmt.Sprintf("OpenAPI documents %s %s, but no matching handler was extracted from source routes", op.Method, op.Path),
-				Endpoint:    op.Method + " " + op.Path,
+				Title:       fmt.Sprintf("Ghost route %s %s documented in OpenAPI but missing from source", op.Method, op.PathTemplate),
+				Description: fmt.Sprintf("OpenAPI documents %s %s, but no matching handler was extracted from source routes", op.Method, op.PathTemplate),
+				Endpoint:    op.Method + " " + op.PathTemplate,
 				OWASP:       "API9:2023",
 				CWE:         "CWE-1059",
 			})
@@ -755,6 +733,5 @@ func AnalyzeArchitectureAndRouteFlows(
 		}
 		findings = append(findings, LintOpenAPISecurity(openAPIDoc, pubRoutes)...)
 	}
-
 	return srcGraph, findings
 }

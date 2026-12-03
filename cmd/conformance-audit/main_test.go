@@ -5,13 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/load"
+	"github.com/pc/backend-boilerplate-conformance-tests/internal/pentest"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/policy"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/provenance"
 	"github.com/pc/backend-boilerplate-conformance-tests/internal/runner"
@@ -138,6 +143,9 @@ func TestRunStaticGraphStage_ArchitectureAndLeakSAST(t *testing.T) {
 
 	if !shouldMonitorEgress([]string{"pentest"}, 123, "") {
 		t.Fatalf("expected egress monitor enabled during pentest with pid")
+	}
+	if !shouldMonitorEgress([]string{"abuse"}, 123, "") {
+		t.Fatalf("expected egress monitor enabled during abuse with pid")
 	}
 	if !shouldMonitorEgress([]string{"load"}, 0, "app-ctr") {
 		t.Fatalf("expected egress monitor enabled during load with container")
@@ -504,5 +512,206 @@ func TestRunAuditPipeline_WaiversProvenanceAndComplianceStageOrdering(t *testing
 		if got := controlStatus(badProvCard, tc.fw, tc.id); got != "fail" {
 			t.Errorf("expected unverified signed provenance to fail %s:%s, got %q", tc.fw, tc.id, got)
 		}
+	}
+}
+
+func TestBuildCoverageSummary_StaticVsDynamicAndUnverifiedOps(t *testing.T) {
+	inv := types.APIInventory{
+		OpenAPILoaded: true,
+		OpenAPISource: "openapi.json",
+		Operations: []types.APIOperation{
+			{Method: "GET", PathTemplate: "/health", Public: true, Sources: []string{"openapi", "manifest"}},
+			{Method: "POST", PathTemplate: "/auth/login", Public: true, Sources: []string{"openapi", "manifest"}},
+			{Method: "GET", PathTemplate: "/auth/me", Public: false, Sources: []string{"openapi", "manifest"}},
+			{Method: "GET", PathTemplate: "/v1/orders", Public: false, Sources: []string{"openapi"}},
+			{Method: "DELETE", PathTemplate: "/v1/alpha/{}", Public: false, Sources: []string{"openapi"}},
+			{Method: "POST", PathTemplate: "/v1/zeta", Public: false, Sources: []string{"openapi"}},
+		},
+	}
+
+	// 1. Static-only run: DynamicStagesRun == false passes StrictSecurityPolicy even with 0% verified ops and undeclared skips.
+	staticPT := pentest.PenTestSuiteOutcome{
+		Results: []types.PenTestCheckResult{
+			{ID: "graphql-introspection-batch-depth", Name: "GraphQL", Status: "skipped", Severity: types.SeverityMedium, Details: "GraphQL disabled", DeclaredCapability: false},
+		},
+	}
+	staticCov := buildCoverageSummary(inv, nil, staticPT, false)
+	if staticCov == nil {
+		t.Fatalf("expected non-nil static CoverageSummary")
+	}
+	if staticCov.DynamicStagesRun {
+		t.Fatalf("expected DynamicStagesRun=false on static-only run")
+	}
+	if staticCov.InventoriedOperations != 6 || staticCov.NonPublicOperations != 4 {
+		t.Fatalf("unexpected static inventory counts: %+v", staticCov)
+	}
+	if staticCov.VerifiedOperations != 0 || staticCov.OperationCoverage != 0 {
+		t.Fatalf("expected 0 verified operations in static-only run, got %+v", staticCov)
+	}
+	if staticCov.PenTestSkipped != 1 || len(staticCov.SkippedChecks) != 1 || staticCov.SkippedChecks[0].DeclaredCapability {
+		t.Fatalf("unexpected static skipped check summary: %+v", staticCov)
+	}
+	staticCard := types.ConformanceScorecard{
+		TargetName:     "static-target",
+		Language:       types.LangGo,
+		PenTestResults: staticPT.Results,
+		Coverage:       staticCov,
+	}
+	if res := policy.EvaluateSecurityPolicy(staticCard, policy.StrictSecurityPolicy()); !res.Passed {
+		t.Fatalf("expected static-only coverage under StrictSecurityPolicy to pass, got %v", res.Violations)
+	}
+
+	// 2. Dynamic run: union of DAST + PenTest verified ops, sorted UnverifiedOperations, PenTest counts, and SkippedChecks.
+	dastTested := []string{"GET /health", "POST /auth/login", "GET /auth/me", "GET /health"}
+	dynamicPT := pentest.PenTestSuiteOutcome{
+		Results: []types.PenTestCheckResult{
+			{ID: "jwt-alg-none", Name: "JWT alg:none", Status: "passed", Severity: types.SeverityCritical},
+			{ID: "bola-cross-user-access", Name: "BOLA", Status: "failed", Severity: types.SeverityCritical, Details: "BOLA violated"},
+			{ID: "auth-refresh-token-replay", Name: "Refresh Replay", Status: "skipped", Severity: types.SeverityHigh, Details: "404 on refresh", DeclaredCapability: true},
+			{ID: "graphql-introspection-batch-depth", Name: "GraphQL", Status: "skipped", Severity: types.SeverityMedium, Details: "Not configured", DeclaredCapability: false},
+		},
+		VerifiedOperationIDs: []string{"GET /auth/me", "GET /v1/orders"},
+		BFLATestedCount:      2,
+	}
+	dynCov := buildCoverageSummary(inv, dastTested, dynamicPT, true)
+	if !dynCov.DynamicStagesRun {
+		t.Fatalf("expected DynamicStagesRun=true")
+	}
+	if dynCov.InventoriedOperations != 6 || dynCov.NonPublicOperations != 4 || dynCov.VerifiedOperations != 4 {
+		t.Fatalf("unexpected dynamic operation counts: %+v", dynCov)
+	}
+	if dynCov.DASTTestedOperations != 3 || dynCov.BFLATestedOperations != 2 {
+		t.Fatalf("expected DASTTestedOperations=3 and BFLATestedOperations=2, got %+v", dynCov)
+	}
+	wantCov := 4.0 / 6.0
+	if math.Abs(dynCov.OperationCoverage-wantCov) > 1e-9 {
+		t.Fatalf("OperationCoverage = %v, want %v", dynCov.OperationCoverage, wantCov)
+	}
+	wantUnverified := []string{"DELETE /v1/alpha/{}", "POST /v1/zeta"}
+	if !slices.Equal(dynCov.UnverifiedOperations, wantUnverified) {
+		t.Fatalf("UnverifiedOperations = %v, want %v", dynCov.UnverifiedOperations, wantUnverified)
+	}
+	if dynCov.PenTestPassed != 1 || dynCov.PenTestFailed != 1 || dynCov.PenTestSkipped != 2 {
+		t.Fatalf("unexpected pen-test tally: %+v", dynCov)
+	}
+	if len(dynCov.SkippedChecks) != 2 || dynCov.SkippedChecks[0].ID != "auth-refresh-token-replay" || !dynCov.SkippedChecks[0].DeclaredCapability || dynCov.SkippedChecks[0].Reason != "404 on refresh" {
+		t.Fatalf("unexpected SkippedChecks: %+v", dynCov.SkippedChecks)
+	}
+}
+
+func TestAcquireDASTBearerToken_FailsClosedWhenAuthConfigured(t *testing.T) {
+	noAuth := types.BoilerplateManifest{
+		Name: "no-auth",
+		Capabilities: types.ManifestCapabilities{
+			Health: types.EndpointSpec{Method: "GET", Path: "/health"},
+		},
+	}
+	var stageErrors []string
+	if tok := acquireDASTBearerToken("http://127.0.0.1:1", noAuth, &stageErrors); tok != "" || len(stageErrors) != 0 {
+		t.Fatalf("expected empty token and 0 stage errors when auth not configured, got tok=%q errs=%v", tok, stageErrors)
+	}
+
+	brokenAuthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer brokenAuthSrv.Close()
+
+	withAuth := types.BoilerplateManifest{
+		Name: "with-auth",
+		Capabilities: types.ManifestCapabilities{
+			Health: types.EndpointSpec{Method: "GET", Path: "/health"},
+			Auth: &types.AuthCapabilities{
+				Register: types.EndpointSpec{Method: "POST", Path: "/auth/register"},
+				Login:    types.EndpointSpec{Method: "POST", Path: "/auth/login", TokenPath: "accessToken"},
+				Me:       types.EndpointSpec{Method: "GET", Path: "/auth/me"},
+			},
+		},
+	}
+
+	stageErrors = nil
+	tok := acquireDASTBearerToken(brokenAuthSrv.URL, withAuth, &stageErrors)
+	if tok != "" {
+		t.Fatalf("expected empty token from broken server, got %q", tok)
+	}
+	if len(stageErrors) != 1 || !strings.Contains(stageErrors[0], "DAST stage authentication setup error:") {
+		t.Fatalf("expected fail-closed DAST auth stageError, got %v", stageErrors)
+	}
+
+	okAuthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/register":
+			w.WriteHeader(http.StatusCreated)
+		case "/auth/login":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"accessToken":"dast-jwt-ok"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer okAuthSrv.Close()
+
+	stageErrors = nil
+	tok = acquireDASTBearerToken(okAuthSrv.URL, withAuth, &stageErrors)
+	if tok != "dast-jwt-ok" || len(stageErrors) != 0 {
+		t.Fatalf("expected dast-jwt-ok and 0 stage errors, got tok=%q errs=%v", tok, stageErrors)
+	}
+}
+
+func TestLoadAndValidateOpenAPISpec_ConfiguredMissingDASTVsStatic(t *testing.T) {
+	targetDir := t.TempDir()
+
+	// 1. DAST-enabled run with configured missing OpenAPI records a stageError and clears dastOpts.OpenAPIURL.
+	srv404 := httptest.NewServer(http.NotFoundHandler())
+	defer srv404.Close()
+
+	mHTTP := types.BoilerplateManifest{
+		Name:       "dast-missing-openapi",
+		Language:   types.LangGo,
+		OpenAPIURL: "/missing-openapi.json",
+	}
+	var dastStageErrs []string
+	doc, src, cfgMissing, err := loadAndValidateOpenAPISpec(context.Background(), targetDir, srv404.URL, mHTTP, parseStages("dast"), &dastStageErrs)
+	if len(doc) != 0 || !cfgMissing || err == nil {
+		t.Fatalf("expected missing configured OpenAPI on 404 server, got len=%d src=%q cfgMissing=%v err=%v", len(doc), src, cfgMissing, err)
+	}
+	if len(dastStageErrs) != 1 || !strings.Contains(dastStageErrs[0], "/missing-openapi.json") {
+		t.Fatalf("expected stageErrors entry for configured missing OpenAPI on dast run, got %v", dastStageErrs)
+	}
+	dastOpts := configureDASTOptions(srv404.URL, mHTTP, "", parseStages("dast"), runner.ModeLocal, targetDir, doc, src, cfgMissing)
+	if dastOpts.OpenAPIURL != "" {
+		t.Fatalf("expected dastOpts.OpenAPIURL cleared when doc==nil && configuredMissing, got %q", dastOpts.OpenAPIURL)
+	}
+
+	// 2. Static-only run with HTTP-only m.OpenAPIURL and no server running does NOT false-error.
+	for _, httpRoute := range []string{"/openapi.json", "http://127.0.0.1:1/openapi.json"} {
+		mStatic := types.BoilerplateManifest{
+			Name:       "static-http-route",
+			Language:   types.LangGo,
+			OpenAPIURL: httpRoute,
+		}
+		var staticStageErrs []string
+		_, _, _, _ = loadAndValidateOpenAPISpec(context.Background(), targetDir, "", mStatic, parseStages("supplychain,source-graph,leak-sast"), &staticStageErrs)
+		if len(staticStageErrs) != 0 {
+			t.Fatalf("expected no false stageErrors on static-only run with OpenAPIURL=%q, got %v", httpRoute, staticStageErrs)
+		}
+	}
+
+	// 3. Containment/traversal rejection records stageErrors even on static-only runs and clears dastOpts.OpenAPIURL.
+	mEscape := types.BoilerplateManifest{
+		Name:       "traversal-openapi",
+		Language:   types.LangGo,
+		OpenAPIURL: "../outside.json",
+	}
+	var escapeErrs []string
+	escDoc, escSrc, escMissing, escErr := loadAndValidateOpenAPISpec(context.Background(), targetDir, "", mEscape, parseStages("source-graph"), &escapeErrs)
+	if len(escDoc) != 0 || !escMissing || escErr == nil {
+		t.Fatalf("expected traversal rejection, got len=%d missing=%v err=%v", len(escDoc), escMissing, escErr)
+	}
+	if len(escapeErrs) != 1 {
+		t.Fatalf("expected 1 stageError for containment rejection on static run, got %v", escapeErrs)
+	}
+	escDASTOpts := configureDASTOptions(srv404.URL, mEscape, "", parseStages("dast"), runner.ModeLocal, targetDir, escDoc, escSrc, escMissing)
+	if escDASTOpts.OpenAPIURL != "" {
+		t.Fatalf("expected dastOpts.OpenAPIURL cleared on containment rejection, got %q", escDASTOpts.OpenAPIURL)
 	}
 }

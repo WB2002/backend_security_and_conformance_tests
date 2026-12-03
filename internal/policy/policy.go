@@ -15,6 +15,9 @@ func StrictSecurityPolicy() types.SecurityPolicy {
 		FailOnUnprotectedRoute:        true,
 		FailOnShadowRoute:             true,
 		FailOnGhostRoute:              true,
+		FailOnDeclaredCapabilitySkip:  true,
+		MinOperationCoverage:          0.80,
+		MaxAbuseFailures:              0,
 		MaxCriticalFindings:           0,
 		MaxHighFindings:               0,
 		MaxMalwareFindings:            0,
@@ -127,6 +130,55 @@ func EvaluateSecurityPolicy(scorecard types.ConformanceScorecard, policy types.S
 	}
 	if penTestFailures > policy.MaxPenTestFailures {
 		violations = append(violations, fmt.Sprintf("pen-test failures (%d) exceed maximum allowed (%d)", penTestFailures, policy.MaxPenTestFailures))
+	}
+
+	if policy.FailOnDeclaredCapabilitySkip {
+		var skipOrder []string
+		skipReasons := make(map[string]string)
+		recordSkip := func(id, reason string) {
+			if id == "" {
+				return
+			}
+			if _, exists := skipReasons[id]; !exists {
+				skipOrder = append(skipOrder, id)
+				skipReasons[id] = reason
+			} else if skipReasons[id] == "" && reason != "" {
+				skipReasons[id] = reason
+			}
+		}
+		for _, pt := range scorecard.PenTestResults {
+			if pt.Status == "skipped" && pt.DeclaredCapability {
+				recordSkip(pt.ID, pt.Details)
+			}
+		}
+		if scorecard.Coverage != nil {
+			for _, sc := range scorecard.Coverage.SkippedChecks {
+				if sc.DeclaredCapability {
+					recordSkip(sc.ID, sc.Reason)
+				}
+			}
+		}
+		for _, id := range skipOrder {
+			reason := skipReasons[id]
+			if reason == "" {
+				reason = "unspecified reason"
+			}
+			violations = append(violations, fmt.Sprintf("declared capability check %q was skipped (%s)", id, reason))
+		}
+	}
+
+	if scorecard.Coverage != nil && scorecard.Coverage.DynamicStagesRun && scorecard.Coverage.InventoriedOperations > 0 && policy.MinOperationCoverage > 0 && scorecard.Coverage.OperationCoverage < policy.MinOperationCoverage {
+		violations = append(violations, fmt.Sprintf("API operation verification coverage %.1f%% (%d/%d) is below minimum %.1f%%", scorecard.Coverage.OperationCoverage*100, scorecard.Coverage.VerifiedOperations, scorecard.Coverage.InventoriedOperations, policy.MinOperationCoverage*100))
+	}
+
+	var abuseFailures int
+	for _, ar := range scorecard.AbuseResults {
+		if ar.Status == "failed" {
+			abuseFailures++
+		}
+	}
+	if abuseFailures > policy.MaxAbuseFailures {
+		violations = append(violations, fmt.Sprintf("abuse-suite failures (%d) exceed maximum allowed (%d)", abuseFailures, policy.MaxAbuseFailures))
 	}
 
 	if policy.RequireLoadTestPass && scorecard.LoadTest != nil && !scorecard.LoadTest.Passed {
